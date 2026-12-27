@@ -33,7 +33,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -306,25 +306,75 @@ def split_long_segment(start, end, text, max_cjk=16, max_latin=48):
 def download_audio(url, job_id):
     import yt_dlp
     out_tmpl = os.path.join(TMP_DIR, f"{job_id}.%(ext)s")
-    ydl_opts = {
-        "noplaylist": True,
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "outtmpl": out_tmpl,
-        "quiet": True,
-        "no_warnings": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        title = sanitize_filename(info.get("title") or "video")
-        filepath = ydl.prepare_filename(info)
-    if not os.path.isfile(filepath):
-        for f in os.listdir(TMP_DIR):
-            if f.startswith(job_id):
-                filepath = os.path.join(TMP_DIR, f)
+    cookies_path = os.path.join(DATA_DIR, "cookies.txt")
+    has_cookies = os.path.isfile(cookies_path)
+
+    strategies = [
+        ("mặc định", None, False),
+        ("android", ["android"], False),
+        ("tv + mweb", ["tv", "mweb", "web_safari"], False),
+        ("default (bỏ sdkless)", ["default", "-android_sdkless", "-web_embedded"], True),
+        ("ios", ["ios"], True),
+    ]
+
+    last_err = None
+    for idx, (label, clients, force_ipv4) in enumerate(strategies):
+        # Xóa file tạm dở dang của lần thử trước
+        for old_f in os.listdir(TMP_DIR):
+            if old_f.startswith(job_id):
+                try:
+                    os.remove(os.path.join(TMP_DIR, old_f))
+                except OSError:
+                    pass
+
+        ydl_opts = {
+            "noplaylist": True,
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": out_tmpl,
+            "quiet": True,
+            "no_warnings": True,
+            "cachedir": False,
+            "retries": 5,
+            "fragment_retries": 5,
+            "socket_timeout": 30,
+            "geo_bypass": True,
+        }
+        if has_cookies:
+            ydl_opts["cookiefile"] = cookies_path
+        if force_ipv4:
+            ydl_opts["source_address"] = "0.0.0.0"
+        if clients:
+            ydl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
+
+        try:
+            if idx > 0:
+                log_ui(f"[Tải] Thử lại chế độ '{label}'...")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                title = sanitize_filename(info.get("title") or "video")
+                filepath = ydl.prepare_filename(info)
+            if not os.path.isfile(filepath):
+                for f in os.listdir(TMP_DIR):
+                    if f.startswith(job_id):
+                        filepath = os.path.join(TMP_DIR, f)
+                        break
+            if os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+                return filepath, title
+            last_err = RuntimeError("Không tìm thấy file audio sau khi tải.")
+        except Exception as exc:
+            last_err = exc
+            err_str = str(exc)
+            logging.warning("yt-dlp strategy '%s' failed: %s", label, err_str)
+            # Chỉ tiếp tục thử client khác nếu là lỗi 403 / format / SABR
+            if not any(k in err_str.lower() for k in ("403", "forbidden", "format", "sabr", "sign in", "bot")):
                 break
-    if not os.path.isfile(filepath):
-        raise RuntimeError("Không tìm thấy file audio sau khi tải.")
-    return filepath, title
+
+    if last_err and "403" in str(last_err):
+        raise RuntimeError(
+            f"{last_err} | Gợi ý: YouTube đang chặn tải trực tiếp video này. "
+            f"Bạn có thể đặt file cookies.txt vào {DATA_DIR} hoặc dùng chức năng chọn file video/audio từ máy."
+        )
+    raise last_err or RuntimeError("Không thể tải audio từ YouTube.")
 
 
 def transcribe_with_vad_fallback(model, audio_path, lang_arg):

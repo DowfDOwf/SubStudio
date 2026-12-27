@@ -11,12 +11,13 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
 
 try:
     import pystray
@@ -25,10 +26,32 @@ try:
 except Exception:
     HAS_TRAY = False
 
+try:
+    from pypinyin import Style, pinyin as get_pinyin
+    HAS_PINYIN = True
+except Exception:
+    HAS_PINYIN = False
+
 APP_NAME = "SubStudio"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 HOST = "127.0.0.1"
 PORT = 8765
+
+# Theme palette
+BG_MAIN = "#0f1117"
+BG_SIDEBAR = "#13161f"
+BG_CARD = "#191d28"
+BORDER = "#262b38"
+TEXT_PRIMARY = "#f8fafc"
+TEXT_MUTED = "#94a3b8"
+ACCENT = "#facc15"
+ACCENT_HOVER = "#eab308"
+SUCCESS = "#22c55e"
+DANGER = "#ef4444"
+DANGER_BG = "#3b151a"
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("dark-blue")
 
 
 def get_resource_path(rel_path):
@@ -65,6 +88,7 @@ DEFAULT_CONFIG = {
     "source_lang": "auto",
     "target_lang": "vi",
     "bilingual": True,
+    "add_pinyin": False,
     "auto_unload_minutes": 10,
     "minimize_to_tray": True,
 }
@@ -74,8 +98,7 @@ def load_config():
     if os.path.isfile(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, encoding="utf-8") as f:
-                data = json.load(f)
-                return {**DEFAULT_CONFIG, **data}
+                return {**DEFAULT_CONFIG, **json.load(f)}
         except Exception:
             pass
     return dict(DEFAULT_CONFIG)
@@ -135,7 +158,7 @@ def get_whisper_model(model_name):
             MODEL_CACHE[model_name] = WhisperModel(
                 model_name, device=DEVICE, compute_type=COMPUTE_TYPE
             )
-            log_ui(f"[AI] Model '{model_name}' sẵn sàng.")
+            log_ui(f"[AI] Model '{model_name}' đã sẵn sàng.")
         return MODEL_CACHE[model_name]
 
 
@@ -146,6 +169,7 @@ def unload_models():
     gc.collect()
     if count > 0:
         log_ui(f"[RAM] Đã giải phóng {count} model Whisper khỏi bộ nhớ.")
+    UI_QUEUE.put(("refresh_ram", None))
     return count
 
 
@@ -173,6 +197,7 @@ def clear_cache_and_tmp():
             except OSError:
                 pass
     log_ui(f"[Cache] Đã dọn sạch cache & file tạm (~{freed:.2f} MB).")
+    UI_QUEUE.put(("refresh_history", None))
     return round(freed, 2)
 
 
@@ -190,6 +215,16 @@ def fmt_srt_time(seconds):
 def sanitize_filename(name):
     name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
     return name[:80] if name else "video_subtitle"
+
+
+def to_pinyin_line(text):
+    if not HAS_PINYIN or not re.search(r"[\u4e00-\u9fff]", text):
+        return ""
+    try:
+        syllables = get_pinyin(text, style=Style.TONE, heteronym=False)
+        return " ".join(s[0] for s in syllables if s and s[0]).strip()
+    except Exception:
+        return ""
 
 
 def translate_single(text, target_lang="vi", source_lang="auto"):
@@ -260,8 +295,7 @@ def split_long_segment(start, end, text, max_cjk=16, max_latin=48):
     parts = [p for p in parts if p]
     total_len = sum(len(p) for p in parts)
     dur = end - start
-    out = []
-    cursor = start
+    out, cursor = [], start
     for idx, p in enumerate(parts):
         nxt = end if idx == len(parts) - 1 else cursor + dur * (len(p) / total_len)
         out.append((cursor, nxt, p))
@@ -293,11 +327,28 @@ def download_audio(url, job_id):
     return filepath, title
 
 
-def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingual, is_local_file=False):
+def transcribe_with_vad_fallback(model, audio_path, lang_arg):
+    try:
+        return model.transcribe(
+            audio_path,
+            language=lang_arg,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 400},
+            beam_size=5,
+        )
+    except Exception as exc:
+        err = str(exc)
+        if "onnx" in err.lower() or "vad" in err.lower() or "NO_SUCHFILE" in err:
+            log_ui("[Cảnh báo] Thiếu file silero_vad_v6.onnx, tự chuyển sang chế độ không VAD...")
+            return model.transcribe(audio_path, language=lang_arg, vad_filter=False, beam_size=5)
+        raise
+
+
+def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingual, add_pinyin=False, is_local_file=False):
     global LAST_AI_USED
     job = JOBS[job_id]
     cache_key = hashlib.md5(
-        f"{source_input}|{model_name}|{source_lang}|{target_lang}|{bilingual}".encode("utf-8")
+        f"{source_input}|{model_name}|{source_lang}|{target_lang}|{bilingual}|{add_pinyin}".encode("utf-8")
     ).hexdigest()
     cache_path = os.path.join(CACHE_DIR, f"{cache_key}.srt")
     meta_path = os.path.join(CACHE_DIR, f"{cache_key}.json")
@@ -307,9 +358,9 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
             srt_text = f.read()
         with open(meta_path, encoding="utf-8") as f:
             meta = json.load(f)
-        msg = f"Đã nạp từ cache (0s): {meta.get('file_name', 'subtitle.srt')}"
+        msg = f"Nạp nhanh từ cache (0s): {meta.get('file_name', 'subtitle.srt')}"
         log_ui(f"[Cache] {msg}")
-        progress_ui(100, msg)
+        progress_ui(1.0, msg)
         job.update({
             "state": "done",
             "progress": 100,
@@ -328,36 +379,32 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
             title = sanitize_filename(os.path.splitext(os.path.basename(source_input))[0])
             log_ui(f"[File] Đang xử lý: {os.path.basename(source_input)}")
         else:
-            msg = "Đang tải audio từ video..."
+            msg = "Đang tải luồng âm thanh..."
             job.update({"state": "downloading", "progress": 10, "message": msg})
-            progress_ui(10, msg)
+            progress_ui(0.10, msg)
             log_ui(f"[Tải] {source_input}")
             audio_path, title = download_audio(source_input, job_id)
             cleanup_audio = True
 
-        msg = f"Đang nạp model '{model_name}'..."
+        msg = f"Đang nạp model Whisper '{model_name}'..."
         job.update({"state": "transcribing", "progress": 25, "message": msg})
-        progress_ui(25, msg)
+        progress_ui(0.25, msg)
         model = get_whisper_model(model_name)
+        UI_QUEUE.put(("refresh_ram", None))
 
         lang_arg = None if source_lang in ("auto", "", None) else source_lang
-        segments, info = model.transcribe(
-            audio_path,
-            language=lang_arg,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400},
-            beam_size=5,
-        )
+        segments, info = transcribe_with_vad_fallback(model, audio_path, lang_arg)
         duration = max(1.0, float(info.duration or 1.0))
 
         raw_cues = []
         for seg in segments:
             LAST_AI_USED = time.time()
             raw_cues.extend(split_long_segment(seg.start, seg.end, seg.text))
-            pct = 25 + min(50, int((seg.end / duration) * 50))
-            msg = f"Đang nhận diện... {int((seg.end / duration) * 100)}% ({len(raw_cues)} câu)"
+            ratio = min(1.0, seg.end / duration)
+            pct = 25 + int(ratio * 50)
+            msg = f"Đang nhận diện giọng nói... {int(ratio * 100)}% ({len(raw_cues)} câu)"
             job.update({"progress": pct, "message": msg})
-            progress_ui(pct, msg)
+            progress_ui(pct / 100.0, msg)
 
         if not raw_cues:
             raise RuntimeError("Không nhận diện được lời thoại nào trong video.")
@@ -367,9 +414,9 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
 
         if target_lang and target_lang != detected_lang:
             msg = f"Đang dịch {len(orig_texts)} câu sang '{target_lang}'..."
-            job.update({"state": "translating", "progress": 80, "message": msg})
-            progress_ui(80, msg)
-            log_ui(f"[Dịch] {detected_lang} → {target_lang} ({len(orig_texts)} câu)...")
+            job.update({"state": "translating", "progress": 82, "message": msg})
+            progress_ui(0.82, msg)
+            log_ui(f"[Dịch] {detected_lang} → {target_lang} ({len(orig_texts)} câu)")
             translated_texts = translate_batch(orig_texts, target_lang=target_lang, source_lang=detected_lang)
         else:
             translated_texts = orig_texts
@@ -378,8 +425,17 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
         for idx, ((s, e, orig), tr) in enumerate(zip(raw_cues, translated_texts), start=1):
             if e <= s:
                 e = s + 0.5
-            body = f"{orig}\n{tr}" if (bilingual and tr and tr != orig) else tr
-            srt_blocks.append(f"{idx}\n{fmt_srt_time(s)} --> {fmt_srt_time(e)}\n{body}")
+            lines = []
+            if bilingual and tr and tr != orig:
+                lines.append(orig)
+                if add_pinyin:
+                    py = to_pinyin_line(orig)
+                    if py:
+                        lines.append(py)
+                lines.append(tr)
+            else:
+                lines.append(tr)
+            srt_blocks.append(f"{idx}\n{fmt_srt_time(s)} --> {fmt_srt_time(e)}\n" + "\n".join(lines))
 
         srt_text = "\n\n".join(srt_blocks) + "\n"
         file_name = f"{title}_{target_lang}.srt"
@@ -387,17 +443,23 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
         with open(cache_path, "w", encoding="utf-8") as f:
             f.write(srt_text)
         with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump({"file_name": file_name, "cue_count": len(srt_blocks), "source": source_input}, f, ensure_ascii=False)
+            json.dump({
+                "file_name": file_name,
+                "cue_count": len(srt_blocks),
+                "source": source_input,
+                "created_at": time.strftime("%Y-%m-%d %H:%M"),
+            }, f, ensure_ascii=False)
 
         if is_local_file:
             sidecar = os.path.join(os.path.dirname(source_input), file_name)
             with open(sidecar, "w", encoding="utf-8") as f:
                 f.write(srt_text)
-            log_ui(f"[Lưu] Đã xuất file cạnh video: {sidecar}")
+            log_ui(f"[Lưu] Đã xuất cạnh file gốc: {sidecar}")
 
         done_msg = f"Hoàn tất! {file_name} ({len(srt_blocks)} câu)"
         log_ui(f"[OK] {done_msg}")
-        progress_ui(100, done_msg)
+        progress_ui(1.0, done_msg)
+        UI_QUEUE.put(("refresh_history", None))
         job.update({
             "state": "done",
             "progress": 100,
@@ -409,7 +471,7 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
     except Exception as exc:
         err = str(exc)
         log_ui(f"[Lỗi] {err}")
-        progress_ui(0, f"Lỗi: {err}")
+        progress_ui(0.0, f"Lỗi: {err}")
         job.update({"state": "error", "progress": 0, "message": err})
     finally:
         if cleanup_audio and audio_path and os.path.isfile(audio_path):
@@ -473,12 +535,10 @@ class APIHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Origin not allowed"})
             return
         if self.path == "/unload":
-            n = unload_models()
-            self._send_json(200, {"ok": True, "unloaded": n})
+            self._send_json(200, {"ok": True, "unloaded": unload_models()})
             return
         if self.path == "/clear-cache":
-            freed = clear_cache_and_tmp()
-            self._send_json(200, {"ok": True, "freed_mb": freed})
+            self._send_json(200, {"ok": True, "freed_mb": clear_cache_and_tmp()})
             return
         if self.path == "/generate":
             length = int(self.headers.get("Content-Length", 0))
@@ -505,6 +565,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     data.get("source_lang", CONFIG["source_lang"]),
                     data.get("target_lang", CONFIG["target_lang"]),
                     bool(data.get("bilingual", CONFIG["bilingual"])),
+                    bool(data.get("add_pinyin", CONFIG["add_pinyin"])),
                     False,
                 ),
                 daemon=True,
@@ -517,181 +578,363 @@ class APIHandler(BaseHTTPRequestHandler):
         pass
 
 
-class SubStudioApp:
-    def __init__(self, root, start_minimized=False):
-        self.root = root
-        self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("640x520")
-        self.root.configure(bg="#18181b")
-        self.root.minsize(580, 460)
+class SubStudioApp(ctk.CTk):
+    def __init__(self, start_minimized=False):
+        super().__init__()
+        self.title(f"{APP_NAME} v{APP_VERSION}")
+        self.geometry("820x560")
+        self.minsize(740, 500)
+        self.configure(fg_color=BG_MAIN)
+
         self.tray_icon = None
         self._exiting = False
+        self.active_page = "home"
 
         ico = get_resource_path(os.path.join("assets", "icon.ico"))
         if sys.platform == "win32" and os.path.isfile(ico):
             try:
-                self.root.iconbitmap(ico)
+                self.iconbitmap(ico)
             except Exception:
                 pass
 
         self.server = ThreadingHTTPServer((HOST, PORT), APIHandler)
-        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.server_thread.start()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-        self._build_ui()
-        log_ui(f"[Server] {APP_NAME} v{APP_VERSION} chạy tại http://{HOST}:{PORT}")
-        log_ui(f"[Dữ liệu] {DATA_DIR}")
-        log_ui(f"[Thiết bị] {DEVICE.upper()} ({COMPUTE_TYPE})")
+        self._build_layout()
+        self.show_page("home")
+        self._refresh_history()
+        self._refresh_ram_label()
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
-        self.root.after(150, self._poll_ui_queue)
-        self.root.after(30000, self._auto_unload_check)
+        log_ui(f"[Server] {APP_NAME} v{APP_VERSION} đã sẵn sàng tại http://{HOST}:{PORT}")
+        log_ui(f"[Thiết bị] {DEVICE.upper()} ({COMPUTE_TYPE}) | Pinyin: {'Bật' if HAS_PINYIN else 'Không có'}")
+
+        self.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        self.after(120, self._poll_ui_queue)
+        self.after(30000, self._auto_unload_check)
 
         if HAS_TRAY:
             self._start_tray()
         if start_minimized and HAS_TRAY:
-            self.root.withdraw()
+            self.withdraw()
 
-    def _build_ui(self):
-        bg, card, fg, accent = "#18181b", "#27272a", "#f4f4f5", "#ffe066"
+    def _build_layout(self):
+        # Sidebar
+        self.sidebar = ctk.CTkFrame(self, width=200, corner_radius=0, fg_color=BG_SIDEBAR, border_width=0)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
 
-        header = tk.Frame(self.root, bg=bg)
-        header.pack(fill="x", padx=16, pady=(14, 6))
-        tk.Label(header, text=f"{APP_NAME}  v{APP_VERSION}", font=("Segoe UI", 16, "bold"), bg=bg, fg=accent).pack(side="left")
-        tk.Label(
-            header,
-            text=f"● Online  {HOST}:{PORT}  ({DEVICE.upper()})",
-            font=("Segoe UI", 9, "bold"),
-            bg=bg,
-            fg="#22c55e",
-        ).pack(side="right", pady=6)
+        brand = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        brand.pack(fill="x", padx=18, pady=(22, 18))
+        ctk.CTkLabel(brand, text="SubStudio", font=ctk.CTkFont(size=22, weight="bold"), text_color=ACCENT).pack(anchor="w")
+        ctk.CTkLabel(brand, text=f"AI Subtitle Studio · v{APP_VERSION}", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(anchor="w")
 
-        inp = tk.Frame(self.root, bg=card, padx=12, pady=12)
-        inp.pack(fill="x", padx=16, pady=6)
-        tk.Label(inp, text="Dán link video (YouTube / Bilibili / web không DRM):", bg=card, fg=fg, font=("Segoe UI", 9)).pack(anchor="w")
+        self.nav_btns = {}
+        nav_items = [
+            ("home", "✦  Tạo phụ đề"),
+            ("history", "◷  Lịch sử & Cache"),
+            ("settings", "⚙  Cài đặt"),
+        ]
+        for key, label in nav_items:
+            btn = ctk.CTkButton(
+                self.sidebar,
+                text=label,
+                anchor="w",
+                height=40,
+                corner_radius=10,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                fg_color="transparent",
+                text_color=TEXT_MUTED,
+                hover_color="#1e2330",
+                command=lambda k=key: self.show_page(k),
+            )
+            btn.pack(fill="x", padx=12, pady=4)
+            self.nav_btns[key] = btn
 
-        url_row = tk.Frame(inp, bg=card)
-        url_row.pack(fill="x", pady=(4, 8))
-        self.url_var = tk.StringVar()
-        tk.Entry(url_row, textvariable=self.url_var, bg="#3f3f46", fg=fg, insertbackground=fg, relief="flat", font=("Segoe UI", 10)).pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
-        tk.Button(url_row, text="Chọn file .mp4", bg="#3f3f46", fg=fg, relief="flat", padx=10, pady=4, command=self.pick_local_file).pack(side="right")
+        # Bottom status pill in sidebar
+        status_card = ctk.CTkFrame(self.sidebar, fg_color=BG_CARD, corner_radius=12, border_width=1, border_color=BORDER)
+        status_card.pack(side="bottom", fill="x", padx=12, pady=16)
+        ctk.CTkLabel(status_card, text="● Extension Ready", font=ctk.CTkFont(size=12, weight="bold"), text_color=SUCCESS).pack(anchor="w", padx=12, pady=(10, 2))
+        ctk.CTkLabel(status_card, text=f"{HOST}:{PORT} · {DEVICE.upper()}", font=ctk.CTkFont(size=10), text_color=TEXT_MUTED).pack(anchor="w", padx=12)
+        self.ram_label = ctk.CTkLabel(status_card, text="RAM AI: Đang nghỉ", font=ctk.CTkFont(size=10), text_color=TEXT_MUTED)
+        self.ram_label.pack(anchor="w", padx=12, pady=(2, 10))
 
-        opt_row = tk.Frame(inp, bg=card)
-        opt_row.pack(fill="x", pady=(0, 8))
-        tk.Label(opt_row, text="Model:", bg=card, fg="#d4d4d8", font=("Segoe UI", 9)).pack(side="left")
-        self.model_var = tk.StringVar(value=CONFIG["model"])
-        cb_m = ttk.Combobox(opt_row, textvariable=self.model_var, values=["tiny", "base", "small", "medium"], width=8, state="readonly")
-        cb_m.pack(side="left", padx=(4, 12))
-        cb_m.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_prefs())
+        # Main container
+        self.main_area = ctk.CTkFrame(self, fg_color=BG_MAIN, corner_radius=0)
+        self.main_area.pack(side="right", fill="both", expand=True, padx=20, pady=18)
 
-        tk.Label(opt_row, text="Gốc:", bg=card, fg="#d4d4d8", font=("Segoe UI", 9)).pack(side="left")
-        self.src_lang_var = tk.StringVar(value=CONFIG["source_lang"])
-        cb_s = ttk.Combobox(opt_row, textvariable=self.src_lang_var, values=["auto", "zh", "en", "ja", "ko"], width=6, state="readonly")
-        cb_s.pack(side="left", padx=(4, 12))
-        cb_s.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_prefs())
+        self.pages = {
+            "home": self._build_home_page(),
+            "history": self._build_history_page(),
+            "settings": self._build_settings_page(),
+        }
 
-        tk.Label(opt_row, text="Dịch:", bg=card, fg="#d4d4d8", font=("Segoe UI", 9)).pack(side="left")
-        self.dst_lang_var = tk.StringVar(value=CONFIG["target_lang"])
-        cb_d = ttk.Combobox(opt_row, textvariable=self.dst_lang_var, values=["vi", "en", "zh-CN"], width=6, state="readonly")
-        cb_d.pack(side="left", padx=(4, 12))
-        cb_d.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_prefs())
+    def _build_home_page(self):
+        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
 
-        self.bilingual_var = tk.BooleanVar(value=CONFIG["bilingual"])
-        tk.Checkbutton(opt_row, text="Song ngữ", variable=self.bilingual_var, command=self._save_ui_prefs, bg=card, fg=fg, selectcolor="#3f3f46", activebackground=card, activeforeground=fg).pack(side="left")
+        ctk.CTkLabel(page, text="Tạo phụ đề song ngữ AI", font=ctk.CTkFont(size=20, weight="bold"), text_color=TEXT_PRIMARY).pack(anchor="w")
+        ctk.CTkLabel(page, text="Dán link video, chọn file .mp4 hoặc bấm trực tiếp từ Chrome Extension.", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(anchor="w", pady=(2, 12))
 
-        tk.Button(inp, text="Bắt đầu tạo SRT song ngữ", bg=accent, fg="#18181b", font=("Segoe UI", 10, "bold"), relief="flat", pady=6, command=self.start_from_url).pack(fill="x")
+        # Input Card
+        card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        card.pack(fill="x", pady=(0, 12))
 
-        # Tray & auto-unload prefs
-        pref_row = tk.Frame(self.root, bg=bg)
-        pref_row.pack(fill="x", padx=16, pady=(2, 2))
-        self.tray_pref_var = tk.BooleanVar(value=CONFIG["minimize_to_tray"])
-        tk.Checkbutton(
-            pref_row,
-            text="Thu xuống khay hệ thống khi bấm X (chạy ngầm cùng Chrome)",
-            variable=self.tray_pref_var,
+        url_row = ctk.CTkFrame(card, fg_color="transparent")
+        url_row.pack(fill="x", padx=16, pady=(16, 10))
+
+        self.url_entry = ctk.CTkEntry(
+            url_row,
+            placeholder_text="https://www.youtube.com/watch?v=...",
+            height=40,
+            corner_radius=10,
+            fg_color="#11141c",
+            border_color=BORDER,
+            font=ctk.CTkFont(size=13),
+        )
+        self.url_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        ctk.CTkButton(url_row, text="Dán", width=62, height=40, corner_radius=10, fg_color="#262b38", hover_color="#333a4b", command=self._paste_url).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(url_row, text="Chọn .mp4", width=96, height=40, corner_radius=10, fg_color="#262b38", hover_color="#333a4b", command=self.pick_local_file).pack(side="left")
+
+        # Options Row
+        opt_row = ctk.CTkFrame(card, fg_color="transparent")
+        opt_row.pack(fill="x", padx=16, pady=(0, 10))
+
+        self.model_var = ctk.StringVar(value=CONFIG["model"])
+        self.src_var = ctk.StringVar(value=CONFIG["source_lang"])
+        self.dst_var = ctk.StringVar(value=CONFIG["target_lang"])
+
+        for label, var, values in [
+            ("Model Whisper", self.model_var, ["tiny", "base", "small", "medium"]),
+            ("Ngôn ngữ gốc", self.src_var, ["auto", "zh", "en", "ja", "ko"]),
+            ("Dịch sang", self.dst_var, ["vi", "en", "zh-CN"]),
+        ]:
+            col = ctk.CTkFrame(opt_row, fg_color="transparent")
+            col.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            ctk.CTkLabel(col, text=label, font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(anchor="w", pady=(0, 3))
+            ctk.CTkOptionMenu(
+                col,
+                variable=var,
+                values=values,
+                height=34,
+                corner_radius=8,
+                fg_color="#11141c",
+                button_color="#262b38",
+                button_hover_color="#333a4b",
+                command=lambda _v: self._save_ui_prefs(),
+            ).pack(fill="x")
+
+        # Switches Row
+        sw_row = ctk.CTkFrame(card, fg_color="transparent")
+        sw_row.pack(fill="x", padx=16, pady=(2, 14))
+        self.bilingual_var = ctk.BooleanVar(value=CONFIG["bilingual"])
+        self.pinyin_var = ctk.BooleanVar(value=CONFIG["add_pinyin"])
+
+        ctk.CTkSwitch(sw_row, text="Song ngữ (gốc + dịch)", variable=self.bilingual_var, progress_color=ACCENT, command=self._save_ui_prefs).pack(side="left", padx=(0, 20))
+        py_sw = ctk.CTkSwitch(sw_row, text="Thêm Pinyin (Hán–Pinyin–Việt)", variable=self.pinyin_var, progress_color=ACCENT, command=self._save_ui_prefs)
+        py_sw.pack(side="left")
+        if not HAS_PINYIN:
+            py_sw.configure(state="disabled")
+
+        # Primary CTA
+        ctk.CTkButton(
+            card,
+            text="⚡  Bắt đầu tạo SRT song ngữ",
+            height=42,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color="#0f1117",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=self.start_from_url,
+        ).pack(fill="x", padx=16, pady=(0, 16))
+
+        # Progress Card
+        p_card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        p_card.pack(fill="x", pady=(0, 12))
+        self.prog_label = ctk.CTkLabel(p_card, text="Đang chờ yêu cầu từ App hoặc Chrome Extension...", font=ctk.CTkFont(size=12), text_color=TEXT_PRIMARY)
+        self.prog_label.pack(anchor="w", padx=16, pady=(12, 6))
+        self.prog_bar = ctk.CTkProgressBar(p_card, height=10, corner_radius=99, progress_color=ACCENT, fg_color="#262b38")
+        self.prog_bar.set(0)
+        self.prog_bar.pack(fill="x", padx=16, pady=(0, 14))
+
+        # Activity Log
+        l_card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        l_card.pack(fill="both", expand=True)
+        ctk.CTkLabel(l_card, text="Nhật ký hoạt động", font=ctk.CTkFont(size=11, weight="bold"), text_color=TEXT_MUTED).pack(anchor="w", padx=14, pady=(10, 4))
+        self.log_box = ctk.CTkTextbox(l_card, fg_color="#11141c", text_color="#cbd5e1", font=ctk.CTkFont(family="Consolas", size=11), corner_radius=8)
+        self.log_box.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.log_box.configure(state="disabled")
+
+        return page
+
+    def _build_history_page(self):
+        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        hdr = ctk.CTkFrame(page, fg_color="transparent")
+        hdr.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(hdr, text="Lịch sử phụ đề & Cache", font=ctk.CTkFont(size=20, weight="bold"), text_color=TEXT_PRIMARY).pack(side="left")
+        ctk.CTkButton(hdr, text="Dọn sạch Cache", width=130, height=34, corner_radius=8, fg_color=DANGER_BG, hover_color="#5c1f27", text_color="#fecaca", command=self.on_clear_cache).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(hdr, text="Mở thư mục", width=110, height=34, corner_radius=8, fg_color="#262b38", hover_color="#333a4b", command=self.open_cache_dir).pack(side="right")
+
+        self.history_list = ctk.CTkScrollableFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        self.history_list.pack(fill="both", expand=True)
+        return page
+
+    def _build_settings_page(self):
+        page = ctk.CTkFrame(self.main_area, fg_color="transparent")
+        ctk.CTkLabel(page, text="Cài đặt hệ thống", font=ctk.CTkFont(size=20, weight="bold"), text_color=TEXT_PRIMARY).pack(anchor="w", pady=(0, 12))
+
+        card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        card.pack(fill="x", pady=(0, 12))
+
+        self.tray_var = ctk.BooleanVar(value=CONFIG["minimize_to_tray"])
+        ctk.CTkSwitch(
+            card,
+            text="Thu xuống khay hệ thống khi bấm nút X (giữ server chạy ngầm cùng Chrome)",
+            variable=self.tray_var,
+            progress_color=ACCENT,
             command=self._save_ui_prefs,
-            bg=bg,
-            fg="#a1a1aa",
-            selectcolor=card,
-            activebackground=bg,
-            activeforeground=fg,
-            font=("Segoe UI", 8),
-        ).pack(side="left")
+        ).pack(anchor="w", padx=18, pady=(18, 12))
 
-        prog_frame = tk.Frame(self.root, bg=bg)
-        prog_frame.pack(fill="x", padx=16, pady=(6, 4))
-        self.prog_label = tk.Label(prog_frame, text="Sẵn sàng nhận yêu cầu từ App hoặc Extension.", bg=bg, fg="#e4e4e7", font=("Segoe UI", 9))
-        self.prog_label.pack(anchor="w")
-        self.prog_bar = ttk.Progressbar(prog_frame, mode="determinate", maximum=100)
-        self.prog_bar.pack(fill="x", pady=(4, 2))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(0, 18))
+        ctk.CTkButton(row, text="Giải phóng RAM (Unload Whisper)", height=38, corner_radius=10, fg_color="#262b38", hover_color="#333a4b", command=self.on_unload).pack(side="left", padx=(0, 10))
+        ctk.CTkButton(row, text="Mở file Log", height=38, corner_radius=10, fg_color="#262b38", hover_color="#333a4b", command=self.open_log_dir).pack(side="left", padx=(0, 10))
+        ctk.CTkButton(row, text="Thoát hẳn ứng dụng", height=38, corner_radius=10, fg_color=DANGER_BG, hover_color="#5c1f27", text_color="#fecaca", command=self.quit_app).pack(side="right")
 
-        log_frame = tk.Frame(self.root, bg=card, padx=8, pady=8)
-        log_frame.pack(fill="both", expand=True, padx=16, pady=6)
-        self.log_text = tk.Text(log_frame, bg=card, fg="#d4d4d8", font=("Consolas", 9), relief="flat", wrap="word", state="disabled")
-        self.log_text.pack(fill="both", expand=True)
+        info = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        info.pack(fill="x")
+        ctk.CTkLabel(info, text=f"Thư mục dữ liệu: {DATA_DIR}", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(anchor="w", padx=18, pady=(14, 4))
+        ctk.CTkLabel(info, text=f"Cổng liên kết Extension: http://{HOST}:{PORT}", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(anchor="w", padx=18, pady=(0, 14))
+        return page
 
-        btn_bar = tk.Frame(self.root, bg=bg)
-        btn_bar.pack(fill="x", padx=16, pady=(4, 14))
-        tk.Button(btn_bar, text="Giải phóng RAM", bg="#3f3f46", fg=fg, relief="flat", padx=10, pady=6, command=self.on_unload).pack(side="left", padx=(0, 6))
-        tk.Button(btn_bar, text="Dọn Cache", bg="#7f1d1d", fg="#fecaca", relief="flat", padx=10, pady=6, command=self.on_clear_cache).pack(side="left", padx=(0, 6))
-        tk.Button(btn_bar, text="Mở thư mục SRT", bg="#3f3f46", fg=fg, relief="flat", padx=10, pady=6, command=self.open_cache_dir).pack(side="left", padx=(0, 6))
-        tk.Button(btn_bar, text="Thoát hẳn", bg="#27272a", fg="#a1a1aa", relief="flat", padx=10, pady=6, command=self.quit_app).pack(side="right")
+    def show_page(self, key):
+        self.active_page = key
+        for k, page in self.pages.items():
+            if k == key:
+                page.pack(fill="both", expand=True)
+                self.nav_btns[k].configure(fg_color="#232836", text_color=ACCENT)
+            else:
+                page.pack_forget()
+                self.nav_btns[k].configure(fg_color="transparent", text_color=TEXT_MUTED)
+        if key == "history":
+            self._refresh_history()
+
+    def _paste_url(self):
+        try:
+            text = self.clipboard_get().strip()
+            if text:
+                self.url_entry.delete(0, "end")
+                self.url_entry.insert(0, text)
+        except Exception:
+            pass
+
+    def _refresh_ram_label(self):
+        if MODEL_CACHE:
+            self.ram_label.configure(text=f"RAM AI: {', '.join(MODEL_CACHE.keys())}", text_color=ACCENT)
+        else:
+            self.ram_label.configure(text="RAM AI: Đang nghỉ", text_color=TEXT_MUTED)
+
+    def _refresh_history(self):
+        for w in self.history_list.winfo_children():
+            w.destroy()
+        metas = [f for f in os.listdir(CACHE_DIR) if f.endswith(".json")]
+        if not metas:
+            ctk.CTkLabel(self.history_list, text="Chưa có phụ đề nào trong cache.", text_color=TEXT_MUTED, font=ctk.CTkFont(size=12)).pack(pady=30)
+            return
+        items = []
+        for fn in metas:
+            try:
+                p = os.path.join(CACHE_DIR, fn)
+                with open(p, encoding="utf-8") as f:
+                    data = json.load(f)
+                data["_srt"] = p.replace(".json", ".srt")
+                data["_mtime"] = os.path.getmtime(p)
+                items.append(data)
+            except Exception:
+                pass
+        items.sort(key=lambda x: x.get("_mtime", 0), reverse=True)
+        for item in items:
+            row = ctk.CTkFrame(self.history_list, fg_color="#11141c", corner_radius=10)
+            row.pack(fill="x", padx=8, pady=5)
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True, padx=12, pady=10)
+            ctk.CTkLabel(txt, text=item.get("file_name", "subtitle.srt"), font=ctk.CTkFont(size=12, weight="bold"), text_color=TEXT_PRIMARY, anchor="w").pack(fill="x")
+            ctk.CTkLabel(txt, text=f"{item.get('cue_count', 0)} câu · {item.get('created_at', '')}", font=ctk.CTkFont(size=10), text_color=TEXT_MUTED, anchor="w").pack(fill="x")
+            srt_path = item["_srt"]
+            ctk.CTkButton(row, text="Mở", width=60, height=30, corner_radius=8, fg_color="#262b38", hover_color="#333a4b", command=lambda p=srt_path: self._open_path(p)).pack(side="right", padx=12)
+
+    def _open_path(self, path):
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as exc:
+            messagebox.showerror("Lỗi", str(exc))
 
     def _save_ui_prefs(self):
         CONFIG.update({
             "model": self.model_var.get(),
-            "source_lang": self.src_lang_var.get(),
-            "target_lang": self.dst_lang_var.get(),
+            "source_lang": self.src_var.get(),
+            "target_lang": self.dst_var.get(),
             "bilingual": self.bilingual_var.get(),
-            "minimize_to_tray": self.tray_pref_var.get(),
+            "add_pinyin": self.pinyin_var.get(),
+            "minimize_to_tray": self.tray_var.get(),
         })
         save_config(CONFIG)
 
     def _start_tray(self):
         png_path = get_resource_path(os.path.join("assets", "icon.png"))
-        img = Image.open(png_path) if os.path.isfile(png_path) else Image.new("RGB", (64, 64), (255, 224, 102))
+        img = Image.open(png_path) if os.path.isfile(png_path) else Image.new("RGB", (64, 64), (250, 204, 21))
         menu = pystray.Menu(
-            pystray.MenuItem("Mở SubStudio", lambda: self.root.after(0, self.show_window), default=True),
-            pystray.MenuItem("Giải phóng RAM", lambda: self.root.after(0, unload_models)),
-            pystray.MenuItem("Dọn Cache", lambda: self.root.after(0, clear_cache_and_tmp)),
+            pystray.MenuItem("Mở SubStudio", lambda: self.after(0, self.show_window), default=True),
+            pystray.MenuItem("Giải phóng RAM", lambda: self.after(0, unload_models)),
+            pystray.MenuItem("Dọn Cache", lambda: self.after(0, clear_cache_and_tmp)),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Thoát hoàn toàn", lambda: self.root.after(0, self.quit_app)),
+            pystray.MenuItem("Thoát hoàn toàn", lambda: self.after(0, self.quit_app)),
         )
         self.tray_icon = pystray.Icon(APP_NAME, img, f"{APP_NAME} (Online)", menu)
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def show_window(self):
-        self.root.deiconify()
-        self.root.lift()
-        self.root.focus_force()
+        self.deiconify()
+        self.lift()
+        self.focus_force()
 
     def _poll_ui_queue(self):
         try:
             while True:
                 kind, payload = UI_QUEUE.get_nowait()
                 if kind == "log":
-                    self.log_text.configure(state="normal")
-                    self.log_text.insert("end", payload + "\n")
-                    self.log_text.see("end")
-                    self.log_text.configure(state="disabled")
+                    self.log_box.configure(state="normal")
+                    self.log_box.insert("end", payload + "\n")
+                    self.log_box.see("end")
+                    self.log_box.configure(state="disabled")
                 elif kind == "progress":
                     pct, msg = payload
-                    self.prog_bar["value"] = pct
+                    self.prog_bar.set(pct)
                     self.prog_label.configure(text=msg)
+                elif kind == "refresh_ram":
+                    self._refresh_ram_label()
+                elif kind == "refresh_history":
+                    if self.active_page == "history":
+                        self._refresh_history()
         except queue.Empty:
             pass
         if not self._exiting:
-            self.root.after(150, self._poll_ui_queue)
+            self.after(120, self._poll_ui_queue)
 
     def _auto_unload_check(self):
         idle_limit = int(CONFIG.get("auto_unload_minutes", 10)) * 60
         if idle_limit > 0 and MODEL_CACHE and (time.time() - LAST_AI_USED > idle_limit):
             unload_models()
         if not self._exiting:
-            self.root.after(30000, self._auto_unload_check)
+            self.after(30000, self._auto_unload_check)
 
     def start_from_url(self):
-        url = self.url_var.get().strip()
+        url = self.url_entry.get().strip()
         if not url.startswith("http"):
             messagebox.showwarning("Thiếu link", "Vui lòng dán link video hợp lệ (http/https).")
             return
@@ -699,7 +942,7 @@ class SubStudioApp:
         JOBS[job_id] = {"job_id": job_id, "state": "queued", "progress": 5, "message": "Đang khởi tạo..."}
         threading.Thread(
             target=run_job,
-            args=(job_id, url, self.model_var.get(), self.src_lang_var.get(), self.dst_lang_var.get(), self.bilingual_var.get(), False),
+            args=(job_id, url, self.model_var.get(), self.src_var.get(), self.dst_var.get(), self.bilingual_var.get(), self.pinyin_var.get(), False),
             daemon=True,
         ).start()
 
@@ -714,7 +957,7 @@ class SubStudioApp:
         JOBS[job_id] = {"job_id": job_id, "state": "queued", "progress": 5, "message": "Đang khởi tạo..."}
         threading.Thread(
             target=run_job,
-            args=(job_id, path, self.model_var.get(), self.src_lang_var.get(), self.dst_lang_var.get(), self.bilingual_var.get(), True),
+            args=(job_id, path, self.model_var.get(), self.src_var.get(), self.dst_var.get(), self.bilingual_var.get(), self.pinyin_var.get(), True),
             daemon=True,
         ).start()
 
@@ -727,19 +970,14 @@ class SubStudioApp:
         messagebox.showinfo("Dọn cache", f"Đã xóa cache & file tạm (~{freed:.2f} MB).")
 
     def open_cache_dir(self):
-        try:
-            if sys.platform == "win32":
-                os.startfile(CACHE_DIR)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", CACHE_DIR])
-            else:
-                subprocess.Popen(["xdg-open", CACHE_DIR])
-        except Exception as exc:
-            messagebox.showerror("Lỗi", str(exc))
+        self._open_path(CACHE_DIR)
+
+    def open_log_dir(self):
+        self._open_path(LOG_DIR)
 
     def on_window_close(self):
-        if HAS_TRAY and self.tray_pref_var.get():
-            self.root.withdraw()
+        if HAS_TRAY and self.tray_var.get():
+            self.withdraw()
             log_ui("[Tray] Đã thu nhỏ xuống khay hệ thống (server vẫn chạy).")
         else:
             self.quit_app()
@@ -757,22 +995,20 @@ class SubStudioApp:
             self.server.server_close()
         except Exception:
             pass
-        self.root.destroy()
+        self.destroy()
 
 
 if __name__ == "__main__":
     if is_port_in_use(HOST, PORT):
-        # Single-instance guard: avoid colliding with already-running SubStudio
         try:
-            tmp_root = tk.Tk()
-            tmp_root.withdraw()
+            import tkinter as tk
+            tmp = tk.Tk()
+            tmp.withdraw()
             messagebox.showinfo(APP_NAME, f"{APP_NAME} đang chạy sẵn rồi! Hãy kiểm tra khay hệ thống (góc phải taskbar).")
-            tmp_root.destroy()
+            tmp.destroy()
         except Exception:
             pass
         sys.exit(0)
 
-    start_min = "--minimized" in sys.argv
-    root = tk.Tk()
-    app = SubStudioApp(root, start_minimized=start_min)
-    root.mainloop()
+    app = SubStudioApp(start_minimized="--minimized" in sys.argv)
+    app.mainloop()

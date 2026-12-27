@@ -1,6 +1,6 @@
 ; Inno Setup script for SubStudio Windows Installer
 #define MyAppName "SubStudio"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "SubStudio"
 #define MyAppExeName "SubStudio.exe"
 
@@ -25,7 +25,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "startup"; Description: "Start SubStudio automatically when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "startup"; Description: "Tự khởi động ngầm SubStudio cùng Windows"; GroupDescription: "Khởi động:"
 
 [Files]
 Source: "dist\SubStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

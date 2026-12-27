@@ -1,21 +1,29 @@
 (() => {
-  if (window.__LOCAL_SRT_OVERLAY_V3__) return;
-  window.__LOCAL_SRT_OVERLAY_V3__ = true;
+  if (window.__SUBSTUDIO_OVERLAY_V12__) return;
+  window.__SUBSTUDIO_OVERLAY_V12__ = true;
 
-  const OVERLAY_ID = "local-srt-overlay-container";
-  const HIDE_STYLE_ID = "local-srt-hide-yt-cc-style";
+  const OVERLAY_ID = "substudio-overlay-container";
+  const HIDE_STYLE_ID = "substudio-hide-yt-cc-style";
+  const TOAST_ID = "substudio-toast";
+  const STYLE_ID = "substudio-overlay-styles";
 
   let cues = [];
   let rawSrtContent = "";
+  let lastCueIdx = -1;
+  let pausedCueIdx = -1;
+  let toastTimer = null;
+
   let state = {
     mode: "srt",            // "ai" | "auto" | "srt"
     enabled: true,
     hideNativeCC: true,
-    displayMode: "bilingual",
+    displayMode: "all",     // "all" | "bilingual" | "vi_only" | "zh_only"
+    autoPause: false,
+    shortcutsEnabled: true,
     targetLang: "vi",
     offsetSec: 0,
     fontSize: 22,
-    bgOpacity: 0.72,
+    bgOpacity: 0.78,
     bottomPct: 12,
     fileName: "",
   };
@@ -28,6 +36,99 @@
   let liveTranslated = "";
   let liveDebounceTimer = null;
   let pendingReqId = 0;
+
+  function injectStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${OVERLAY_ID} .ss-box {
+        display: inline-block;
+        position: relative;
+        padding: 6px 15px;
+        border-radius: 8px;
+        pointer-events: auto;
+        cursor: default;
+        transition: background 0.15s ease;
+        border: 1px solid transparent;
+      }
+      #${OVERLAY_ID} .ss-box:hover {
+        border-color: rgba(250, 204, 21, 0.35);
+      }
+      #${OVERLAY_ID} .ss-actions {
+        position: absolute;
+        top: -28px;
+        right: 0;
+        display: flex;
+        gap: 4px;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.15s ease;
+        background: rgba(15, 17, 23, 0.92);
+        padding: 3px 6px;
+        border-radius: 6px;
+        border: 1px solid rgba(250, 204, 21, 0.35);
+      }
+      #${OVERLAY_ID} .ss-box:hover .ss-actions {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      #${OVERLAY_ID} .ss-act-btn {
+        background: transparent;
+        color: #f8fafc;
+        border: none;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 2px 6px;
+        border-radius: 4px;
+        white-space: nowrap;
+        font-family: "Segoe UI", Arial, sans-serif;
+      }
+      #${OVERLAY_ID} .ss-act-btn:hover {
+        background: rgba(250, 204, 21, 0.2);
+        color: #facc15;
+      }
+      #${TOAST_ID} {
+        position: absolute;
+        top: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(15, 17, 23, 0.92);
+        color: #facc15;
+        border: 1px solid rgba(250, 204, 21, 0.45);
+        padding: 6px 14px;
+        border-radius: 99px;
+        font-size: 13px;
+        font-weight: 600;
+        font-family: "Segoe UI", Arial, sans-serif;
+        z-index: 2147483647;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.18s ease;
+      }
+      #${TOAST_ID}.show {
+        opacity: 1;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function showToast(msg) {
+    const video = getActiveVideo();
+    const mount = getMountContainer(video);
+    if (!mount) return;
+    let t = document.getElementById(TOAST_ID);
+    if (!t) {
+      t = document.createElement("div");
+      t.id = TOAST_ID;
+    }
+    if (t.parentElement !== mount) mount.appendChild(t);
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("show"), 1300);
+  }
 
   function parseTime(ts) {
     const m = ts.trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
@@ -62,6 +163,54 @@
     return parsed.sort((a, b) => a.start - b.start);
   }
 
+  function isPinyinLine(line) {
+    if (!line) return false;
+    if (/[\u4e00-\u9fff]/.test(line)) return false;
+    return /[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(line);
+  }
+
+  function classifyCueLines(lines) {
+    if (!lines || lines.length === 0) return [];
+    if (lines.length >= 3) {
+      return [
+        { role: "zh", text: lines[0] },
+        { role: isPinyinLine(lines[1]) ? "py" : "zh", text: lines[1] },
+        { role: "vi", text: lines.slice(2).join(" ") },
+      ];
+    }
+    if (lines.length === 2) {
+      if (isPinyinLine(lines[1])) {
+        return [
+          { role: "zh", text: lines[0] },
+          { role: "py", text: lines[1] },
+        ];
+      }
+      return [
+        { role: "zh", text: lines[0] },
+        { role: "vi", text: lines[1] },
+      ];
+    }
+    return [{ role: state.displayMode === "vi_only" ? "vi" : "zh", text: lines[0] }];
+  }
+
+  function filterClassified(classified) {
+    const mode = state.displayMode;
+    if (mode === "all") return classified;
+    if (mode === "bilingual") {
+      const noPy = classified.filter((item) => item.role !== "py");
+      return noPy.length ? noPy : classified;
+    }
+    if (mode === "vi_only") {
+      const vi = classified.filter((item) => item.role === "vi");
+      return vi.length ? vi : [classified[classified.length - 1]];
+    }
+    if (mode === "zh_only") {
+      const zh = classified.filter((item) => item.role === "zh");
+      return zh.length ? zh : [classified[0]];
+    }
+    return classified;
+  }
+
   function getActiveVideo() {
     const videos = Array.from(document.querySelectorAll("video"));
     if (videos.length === 0) return null;
@@ -81,6 +230,7 @@
   }
 
   function ensureOverlay(video) {
+    injectStyles();
     let el = document.getElementById(OVERLAY_ID);
     const mount = getMountContainer(video);
     if (!el) {
@@ -90,14 +240,14 @@
         "position: absolute",
         "left: 50%",
         "transform: translateX(-50%)",
-        "max-width: 86%",
+        "max-width: 88%",
         "text-align: center",
         "z-index: 2147483647",
         "pointer-events: none",
-        "line-height: 1.4",
+        "line-height: 1.38",
         "font-family: 'Microsoft YaHei', 'Noto Sans CJK SC', 'PingFang SC', 'Segoe UI', Arial, sans-serif",
         "font-weight: 600",
-        "text-shadow: 0 2px 4px rgba(0,0,0,0.92)",
+        "text-shadow: 0 2px 5px rgba(0,0,0,0.92)",
       ].join(";");
     }
     if (mount !== document.body) {
@@ -134,6 +284,37 @@
     }
   }
 
+  function saveVocabItem(lines) {
+    const classified = classifyCueLines(lines);
+    const zh = (classified.find((i) => i.role === "zh")?.text || lines[0] || "").trim();
+    const py = (classified.find((i) => i.role === "py")?.text || "").trim();
+    const vi = (classified.find((i) => i.role === "vi")?.text || "").trim();
+    if (!zh && !vi) return;
+
+    const video = getActiveVideo();
+    const ts = video ? Math.floor(video.currentTime) : 0;
+    chrome.storage.local.get(["vocabList"], (saved) => {
+      const list = Array.isArray(saved.vocabList) ? saved.vocabList : [];
+      if (list.some((item) => item.zh === zh && item.vi === vi)) {
+        showToast("Đã có trong sổ từ vựng");
+        return;
+      }
+      list.unshift({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        zh,
+        py,
+        vi,
+        url: window.location.href,
+        title: (document.title || "").replace(" - YouTube", "").slice(0, 60),
+        timeSec: ts,
+        savedAt: new Date().toISOString(),
+      });
+      chrome.storage.local.set({ vocabList: list.slice(0, 500) }, () => {
+        showToast("★ Đã lưu câu vào từ vựng");
+      });
+    });
+  }
+
   function renderLines(el, lines) {
     if (!state.enabled || !lines || lines.length === 0) {
       if (lastRenderKey !== "") {
@@ -143,40 +324,70 @@
       return;
     }
 
-    const filtered =
-      state.displayMode === "vi_only" && lines.length >= 2
-        ? [lines[lines.length - 1]]
-        : lines;
-
+    const classified = classifyCueLines(lines);
+    const visible = filterClassified(classified);
     const key =
-      filtered.join("\n") +
+      visible.map((i) => `${i.role}:${i.text}`).join("\n") +
       `|${state.bgOpacity}|${state.fontSize}|${state.displayMode}`;
     if (key === lastRenderKey) return;
     lastRenderKey = key;
 
     const box = document.createElement("div");
-    box.style.cssText = [
-      "display: inline-block",
-      `background: rgba(0, 0, 0, ${state.bgOpacity})`,
-      "padding: 5px 14px",
-      "border-radius: 6px",
-    ].join(";");
+    box.className = "ss-box";
+    box.style.background = `rgba(10, 12, 18, ${state.bgOpacity})`;
 
-    filtered.forEach((line, idx) => {
+    const actions = document.createElement("div");
+    actions.className = "ss-actions";
+
+    const btnReplay = document.createElement("button");
+    btnReplay.className = "ss-act-btn";
+    btnReplay.textContent = "↺ Lặp";
+    btnReplay.title = "Lặp lại câu (phím S)";
+    btnReplay.addEventListener("click", (e) => {
+      e.stopPropagation();
+      replayCurrentCue();
+    });
+
+    const btnCopy = document.createElement("button");
+    btnCopy.className = "ss-act-btn";
+    btnCopy.textContent = "Copy";
+    btnCopy.title = "Sao chép câu";
+    btnCopy.addEventListener("click", (e) => {
+      e.stopPropagation();
+      navigator.clipboard?.writeText(lines.join("\n")).then(() => showToast("Đã copy câu"));
+    });
+
+    const btnSave = document.createElement("button");
+    btnSave.className = "ss-act-btn";
+    btnSave.textContent = "★ Lưu";
+    btnSave.title = "Lưu vào sổ từ vựng";
+    btnSave.addEventListener("click", (e) => {
+      e.stopPropagation();
+      saveVocabItem(lines);
+    });
+
+    actions.appendChild(btnReplay);
+    actions.appendChild(btnCopy);
+    actions.appendChild(btnSave);
+    box.appendChild(actions);
+
+    visible.forEach((item, idx) => {
       const div = document.createElement("div");
-      div.textContent = line;
-      if (filtered.length >= 2) {
-        if (idx === 0) {
-          div.style.color = "#ffffff";
-          div.style.fontSize = `${Math.max(12, Math.round(state.fontSize * 0.88))}px`;
-        } else {
-          div.style.color = "#ffe066";
-          div.style.fontSize = `${state.fontSize}px`;
-          div.style.marginTop = "2px";
-        }
+      div.textContent = item.text;
+      if (item.role === "zh") {
+        div.style.color = "#f8fafc";
+        div.style.fontSize = `${Math.max(13, Math.round(state.fontSize * (visible.length >= 2 ? 0.92 : 1)))}px`;
+        div.style.letterSpacing = "0.02em";
+      } else if (item.role === "py") {
+        div.style.color = "#93c5fd";
+        div.style.fontSize = `${Math.max(11, Math.round(state.fontSize * 0.62))}px`;
+        div.style.fontWeight = "500";
+        div.style.marginTop = "2px";
+        div.style.letterSpacing = "0.01em";
       } else {
-        div.style.color = state.displayMode === "vi_only" ? "#ffe066" : "#ffffff";
+        div.style.color = "#facc15";
         div.style.fontSize = `${state.fontSize}px`;
+        if (idx > 0) div.style.marginTop = "3px";
       }
       box.appendChild(div);
     });
@@ -185,7 +396,7 @@
     el.appendChild(box);
   }
 
-  function findCue(t) {
+  function findCueIndex(t) {
     let lo = 0;
     let hi = cues.length - 1;
     while (lo <= hi) {
@@ -193,9 +404,50 @@
       const c = cues[mid];
       if (t < c.start) hi = mid - 1;
       else if (t > c.end) lo = mid + 1;
-      else return c;
+      else return mid;
     }
-    return null;
+    return -1;
+  }
+
+  function seekToCue(idx) {
+    const video = getActiveVideo();
+    if (!video || cues.length === 0) return;
+    const clamped = Math.max(0, Math.min(cues.length - 1, idx));
+    pausedCueIdx = -1;
+    lastCueIdx = clamped;
+    video.currentTime = Math.max(0, cues[clamped].start + state.offsetSec + 0.02);
+    if (video.paused) video.play().catch(() => {});
+  }
+
+  function replayCurrentCue() {
+    const video = getActiveVideo();
+    if (!video || cues.length === 0) return;
+    const t = video.currentTime - state.offsetSec;
+    let idx = findCueIndex(t);
+    if (idx === -1) {
+      idx = lastCueIdx >= 0 ? lastCueIdx : cues.findLastIndex((c) => c.start <= t);
+    }
+    if (idx >= 0) {
+      seekToCue(idx);
+      showToast(`↺ Câu ${idx + 1}/${cues.length}`);
+    }
+  }
+
+  function stepCue(delta) {
+    const video = getActiveVideo();
+    if (!video || cues.length === 0) return;
+    const t = video.currentTime - state.offsetSec;
+    let idx = findCueIndex(t);
+    if (idx === -1) {
+      idx = cues.findIndex((c) => c.start > t);
+      if (idx === -1) idx = cues.length - 1;
+      else if (delta < 0) idx = Math.max(0, idx - 1);
+      else idx = Math.min(cues.length - 1, idx);
+    } else {
+      idx = Math.max(0, Math.min(cues.length - 1, idx + delta));
+    }
+    seekToCue(idx);
+    showToast(`${delta < 0 ? "⏮" : "⏭"} Câu ${idx + 1}/${cues.length}`);
   }
 
   function readYouTubeCaptionText() {
@@ -260,8 +512,26 @@
         if (raw) renderLines(el, liveTranslated ? [raw, liveTranslated] : [raw]);
         else renderLines(el, null);
       } else if (cues.length > 0) {
-        const cue = findCue(video.currentTime - state.offsetSec);
-        renderLines(el, cue ? cue.lines : null);
+        const t = video.currentTime - state.offsetSec;
+        const idx = findCueIndex(t);
+
+        if (state.autoPause && !video.paused && lastCueIdx >= 0 && lastCueIdx !== pausedCueIdx) {
+          const prev = cues[lastCueIdx];
+          if (prev && t >= prev.end - 0.06 && idx !== lastCueIdx) {
+            video.pause();
+            pausedCueIdx = lastCueIdx;
+            renderLines(el, prev.lines);
+            rafId = requestAnimationFrame(tick);
+            return;
+          }
+        }
+
+        if (idx >= 0) {
+          lastCueIdx = idx;
+          renderLines(el, cues[idx].lines);
+        } else {
+          renderLines(el, null);
+        }
       } else {
         renderLines(el, null);
       }
@@ -278,6 +548,8 @@
       enabled: state.enabled,
       hideNativeCC: state.hideNativeCC,
       displayMode: state.displayMode,
+      autoPause: state.autoPause,
+      shortcutsEnabled: state.shortcutsEnabled,
       targetLang: state.targetLang,
       offsetSec: state.offsetSec,
       fontSize: state.fontSize,
@@ -286,11 +558,44 @@
     });
   }
 
+  document.addEventListener("keydown", (e) => {
+    if (!state.enabled || !state.shortcutsEnabled || cues.length === 0) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return;
+
+    const k = e.key.toLowerCase();
+    if (k === "a") {
+      e.preventDefault();
+      stepCue(-1);
+    } else if (k === "s") {
+      e.preventDefault();
+      replayCurrentCue();
+    } else if (k === "d") {
+      e.preventDefault();
+      stepCue(1);
+    } else if (k === "p") {
+      e.preventDefault();
+      state.displayMode = state.displayMode === "all" ? "bilingual" : "all";
+      lastRenderKey = "";
+      persistState();
+      showToast(state.displayMode === "all" ? "Pinyin: Bật" : "Pinyin: Tắt");
+    } else if (k === "h") {
+      e.preventDefault();
+      state.enabled = !state.enabled;
+      lastRenderKey = "";
+      persistState();
+      syncHideNativeCC();
+    }
+  });
+
   chrome.storage.local.get(
     [
       "enabled",
       "hideNativeCC",
       "displayMode",
+      "autoPause",
+      "shortcutsEnabled",
       "targetLang",
       "offsetSec",
       "fontSize",
@@ -312,6 +617,8 @@
     lastLiveRaw = "";
     liveTranslated = "";
     lastRenderKey = "";
+    lastCueIdx = -1;
+    pausedCueIdx = -1;
     startCaptionObserver();
     syncHideNativeCC();
   });
@@ -338,6 +645,8 @@
       state.fileName = msg.fileName || "subtitle.srt";
       state.mode = "srt";
       state.enabled = true;
+      lastCueIdx = -1;
+      pausedCueIdx = -1;
       lastRenderKey = "";
       syncHideNativeCC();
       sendResponse({ ok: true, cueCount: cues.length, fileName: state.fileName });
@@ -348,6 +657,8 @@
       cues = [];
       rawSrtContent = "";
       state.fileName = "";
+      lastCueIdx = -1;
+      pausedCueIdx = -1;
       lastRenderKey = "";
       syncHideNativeCC();
       sendResponse({ ok: true });
@@ -357,6 +668,7 @@
     if (msg.type === "UPDATE_STATE") {
       state = { ...state, ...msg.payload };
       lastRenderKey = "";
+      pausedCueIdx = -1;
       if (msg.payload?.targetLang) {
         lastLiveRaw = "";
         liveTranslated = "";

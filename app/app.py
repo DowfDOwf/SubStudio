@@ -33,7 +33,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 HOST = "127.0.0.1"
 PORT = 8765
 

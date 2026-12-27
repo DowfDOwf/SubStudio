@@ -9,13 +9,16 @@ const progressBar = document.getElementById("progressBar");
 const tabAi = document.getElementById("tabAi");
 const tabAuto = document.getElementById("tabAuto");
 const tabSrt = document.getElementById("tabSrt");
+const tabVocab = document.getElementById("tabVocab");
 const panelAi = document.getElementById("panelAi");
 const panelAuto = document.getElementById("panelAuto");
 const panelSrt = document.getElementById("panelSrt");
+const panelVocab = document.getElementById("panelVocab");
 
 const whisperModelSelect = document.getElementById("whisperModel");
 const sourceLangSelect = document.getElementById("sourceLang");
 const targetLangSelect = document.getElementById("targetLang");
+const addPinyinCheck = document.getElementById("addPinyinCheck");
 const generateBtn = document.getElementById("generateBtn");
 const downloadBtn = document.getElementById("downloadBtn");
 
@@ -26,9 +29,15 @@ const offsetMinus = document.getElementById("offsetMinus");
 const offsetPlus = document.getElementById("offsetPlus");
 const offsetReset = document.getElementById("offsetReset");
 
+const vocabCountEl = document.getElementById("vocabCount");
+const vocabListEl = document.getElementById("vocabList");
+const exportVocabBtn = document.getElementById("exportVocabBtn");
+const clearVocabBtn = document.getElementById("clearVocabBtn");
+
 const hideNativeCCCheck = document.getElementById("hideNativeCC");
 const toggleBtn = document.getElementById("toggleBtn");
 const displayModeBtn = document.getElementById("displayModeBtn");
+const autoPauseBtn = document.getElementById("autoPauseBtn");
 const fontSizeInput = document.getElementById("fontSize");
 const fontSizeVal = document.getElementById("fontSizeVal");
 const bgOpacityInput = document.getElementById("bgOpacity");
@@ -36,7 +45,14 @@ const bgOpacityVal = document.getElementById("bgOpacityVal");
 const bottomPctInput = document.getElementById("bottomPct");
 const bottomPctVal = document.getElementById("bottomPctVal");
 
-let activeTabUI = "ai";
+const DISPLAY_MODES = ["all", "bilingual", "vi_only", "zh_only"];
+const DISPLAY_LABELS = {
+  all: "Hán–Pinyin–Việt",
+  bilingual: "Song ngữ",
+  vi_only: "Chỉ bản dịch",
+  zh_only: "Chỉ chữ gốc",
+};
+
 let serverOnline = false;
 let pollTimer = null;
 let currentPageUrl = "";
@@ -45,11 +61,12 @@ let currentState = {
   mode: "srt",
   enabled: true,
   hideNativeCC: true,
-  displayMode: "bilingual",
+  displayMode: "all",
+  autoPause: false,
   targetLang: "vi",
   offsetSec: 0,
   fontSize: 22,
-  bgOpacity: 0.72,
+  bgOpacity: 0.78,
   bottomPct: 12,
   fileName: "",
   cueCount: 0,
@@ -80,23 +97,32 @@ function setProgress(pct, msg) {
 }
 
 function switchTab(name) {
-  activeTabUI = name;
   tabAi.classList.toggle("active", name === "ai");
   tabAuto.classList.toggle("active", name === "auto");
   tabSrt.classList.toggle("active", name === "srt");
+  tabVocab.classList.toggle("active", name === "vocab");
   panelAi.classList.toggle("active", name === "ai");
   panelAuto.classList.toggle("active", name === "auto");
   panelSrt.classList.toggle("active", name === "srt");
+  panelVocab.classList.toggle("active", name === "vocab");
+
   if (name === "auto") pushState({ mode: "auto" });
-  else if (name === "srt" || currentState.cueCount > 0) pushState({ mode: "srt" });
+  else if (name === "srt" || (name === "ai" && currentState.cueCount > 0)) pushState({ mode: "srt" });
+  else if (name === "vocab") loadVocab();
 }
 
 function updateUI() {
   targetLangSelect.value = currentState.targetLang;
   hideNativeCCCheck.checked = currentState.hideNativeCC;
+
   toggleBtn.textContent = currentState.enabled ? "Đang Bật" : "Đang Tắt";
-  displayModeBtn.textContent =
-    currentState.displayMode === "bilingual" ? "Song ngữ" : "Chỉ bản dịch";
+  toggleBtn.classList.toggle("on", currentState.enabled);
+
+  displayModeBtn.textContent = DISPLAY_LABELS[currentState.displayMode] || "Song ngữ";
+
+  autoPauseBtn.textContent = currentState.autoPause ? "Auto-Pause: Bật" : "Auto-Pause";
+  autoPauseBtn.classList.toggle("on", currentState.autoPause);
+
   downloadBtn.disabled = !currentState.hasRawSrt;
 
   offsetVal.textContent = `${currentState.offsetSec >= 0 ? "+" : ""}${currentState.offsetSec.toFixed(1)}s`;
@@ -109,14 +135,94 @@ function updateUI() {
 
   if (!pollTimer) {
     if (currentState.mode === "auto") {
-      setProgress(null, "Đang bật chế độ Auto Dịch từ CC YouTube.");
+      setProgress(null, "Đang bật Auto Dịch từ CC YouTube.");
     } else if (currentState.cueCount > 0) {
-      setProgress(null, `Đang phát: ${currentState.fileName} (${currentState.cueCount} câu, trễ 0ms)`);
+      setProgress(null, `Đang phát: ${currentState.fileName} (${currentState.cueCount} câu)`);
     } else {
-      setProgress(null, "Chưa có phụ đề. Bấm 'Tạo SRT & Tự nạp' hoặc chọn file .SRT.");
+      setProgress(null, "Chưa có phụ đề. Bấm 'Tạo phụ đề AI' hoặc chọn file .SRT.");
     }
   }
 }
+
+function loadVocab() {
+  chrome.storage.local.get(["vocabList"], (saved) => {
+    const list = Array.isArray(saved.vocabList) ? saved.vocabList : [];
+    vocabCountEl.textContent = String(list.length);
+    exportVocabBtn.disabled = list.length === 0;
+    clearVocabBtn.disabled = list.length === 0;
+
+    if (list.length === 0) {
+      vocabListEl.innerHTML =
+        '<div class="hint">Rê chuột vào phụ đề đang phát rồi bấm <b>★ Lưu</b> để lưu câu cần học.</div>';
+      return;
+    }
+
+    vocabListEl.innerHTML = "";
+    list.forEach((item) => {
+      const card = document.createElement("div");
+      card.className = "vocab-item";
+
+      const zh = document.createElement("div");
+      zh.className = "vocab-zh";
+      zh.textContent = item.zh || "";
+      card.appendChild(zh);
+
+      if (item.py) {
+        const py = document.createElement("div");
+        py.className = "vocab-py";
+        py.textContent = item.py;
+        card.appendChild(py);
+      }
+
+      if (item.vi) {
+        const vi = document.createElement("div");
+        vi.className = "vocab-vi";
+        vi.textContent = item.vi;
+        card.appendChild(vi);
+      }
+
+      const del = document.createElement("button");
+      del.className = "vocab-del";
+      del.textContent = "×";
+      del.title = "Xóa câu này";
+      del.addEventListener("click", () => {
+        const next = list.filter((x) => x.id !== item.id);
+        chrome.storage.local.set({ vocabList: next }, loadVocab);
+      });
+      card.appendChild(del);
+
+      vocabListEl.appendChild(card);
+    });
+  });
+}
+
+function escapeCsv(val) {
+  const s = String(val || "").replace(/"/g, '""');
+  return `"${s}"`;
+}
+
+exportVocabBtn.addEventListener("click", () => {
+  chrome.storage.local.get(["vocabList"], (saved) => {
+    const list = Array.isArray(saved.vocabList) ? saved.vocabList : [];
+    if (list.length === 0) return;
+    const rows = [["Chữ Hán", "Pinyin", "Nghĩa tiếng Việt", "Nguồn", "Link"]];
+    list.forEach((item) => {
+      rows.push([item.zh, item.py, item.vi, item.title, item.url]);
+    });
+    const csv = "\uFEFF" + rows.map((r) => r.map(escapeCsv).join(",")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "SubStudio-Vocab-Anki.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+});
+
+clearVocabBtn.addEventListener("click", () => {
+  chrome.storage.local.set({ vocabList: [] }, loadVocab);
+});
 
 async function checkServer() {
   try {
@@ -125,14 +231,15 @@ async function checkServer() {
       const data = await res.json();
       serverOnline = true;
       serverDot.classList.add("ok");
-      serverText.textContent = `Server sẵn sàng (${(data.device || "cpu").toUpperCase()})`;
+      const dev = (data.device || "cpu").toUpperCase();
+      serverText.textContent = `App SubStudio sẵn sàng (${dev})`;
       generateBtn.disabled = Boolean(pollTimer);
       return;
     }
   } catch (_e) {}
   serverOnline = false;
   serverDot.classList.remove("ok");
-  serverText.textContent = "Chưa bật server Python (chạy start_server.bat)";
+  serverText.textContent = "Chưa mở app SubStudio trên máy tính";
   generateBtn.disabled = true;
 }
 
@@ -168,7 +275,7 @@ function pollJob(jobId) {
           currentState.enabled = true;
           chrome.storage.local.remove(["activeJobId"]);
           updateUI();
-          setProgress(100, `Hoàn tất & đã tự nạp: ${loadRes.fileName} (${loadRes.cueCount} câu)`);
+          setProgress(100, `Hoàn tất: ${loadRes.fileName} (${loadRes.cueCount} câu)`);
         }
       } else if (data.state === "error") {
         clearInterval(pollTimer);
@@ -187,7 +294,7 @@ generateBtn.addEventListener("click", async () => {
     return setProgress(null, "Hãy mở trang video hợp lệ rồi thử lại.");
   }
   generateBtn.disabled = true;
-  setProgress(5, "Đang gửi link video tới server Python...");
+  setProgress(5, "Đang gửi link video tới SubStudio...");
   try {
     const res = await fetch(`${SERVER_URL}/generate`, {
       method: "POST",
@@ -198,6 +305,7 @@ generateBtn.addEventListener("click", async () => {
         source_lang: sourceLangSelect.value,
         target_lang: targetLangSelect.value,
         bilingual: true,
+        add_pinyin: addPinyinCheck.checked,
       }),
     });
     const data = await res.json();
@@ -227,6 +335,7 @@ downloadBtn.addEventListener("click", async () => {
 tabAi.addEventListener("click", () => switchTab("ai"));
 tabAuto.addEventListener("click", () => switchTab("auto"));
 tabSrt.addEventListener("click", () => switchTab("srt"));
+tabVocab.addEventListener("click", () => switchTab("vocab"));
 
 targetLangSelect.addEventListener("change", () =>
   pushState({ targetLang: targetLangSelect.value })
@@ -234,6 +343,9 @@ targetLangSelect.addEventListener("change", () =>
 hideNativeCCCheck.addEventListener("change", () =>
   pushState({ hideNativeCC: hideNativeCCCheck.checked })
 );
+addPinyinCheck.addEventListener("change", () => {
+  chrome.storage.local.set({ addPinyinPref: addPinyinCheck.checked });
+});
 
 srtFileInput.addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
@@ -266,11 +378,15 @@ clearBtn.addEventListener("click", async () => {
 toggleBtn.addEventListener("click", () =>
   pushState({ enabled: !currentState.enabled })
 );
-displayModeBtn.addEventListener("click", () =>
-  pushState({
-    displayMode: currentState.displayMode === "bilingual" ? "vi_only" : "bilingual",
-  })
+displayModeBtn.addEventListener("click", () => {
+  const idx = DISPLAY_MODES.indexOf(currentState.displayMode);
+  const next = DISPLAY_MODES[(idx + 1) % DISPLAY_MODES.length];
+  pushState({ displayMode: next });
+});
+autoPauseBtn.addEventListener("click", () =>
+  pushState({ autoPause: !currentState.autoPause })
 );
+
 offsetMinus.addEventListener("click", () =>
   pushState({ offsetSec: Math.round((currentState.offsetSec - 0.5) * 10) / 10 })
 );
@@ -290,6 +406,12 @@ bottomPctInput.addEventListener("input", () =>
 );
 
 async function init() {
+  chrome.storage.local.get(["addPinyinPref"], (saved) => {
+    if (typeof saved.addPinyinPref === "boolean") {
+      addPinyinCheck.checked = saved.addPinyinPref;
+    }
+  });
+  loadVocab();
   const res = await sendToActiveTab({ type: "GET_STATUS" });
   if (res) {
     currentState = { ...currentState, ...res };

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Local SRT AI Studio v3</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      width: 335px;
+      margin: 0;
+      padding: 14px;
+      font-family: "Segoe UI", Arial, sans-serif;
+      background: #18181b;
+      color: #f4f4f5;
+      font-size: 13px;
+    }
+    h1 {
+      font-size: 15px;
+      margin: 0 0 8px 0;
+      color: #ffe066;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge {
+      font-size: 10px;
+      background: #3f3f46;
+      color: #ffe066;
+      padding: 2px 6px;
+      border-radius: 99px;
+    }
+    .server-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      background: #27272a;
+      padding: 6px 10px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+      color: #d4d4d8;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+      flex-shrink: 0;
+    }
+    .dot.ok { background: #22c55e; }
+    .status {
+      background: #27272a;
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: #e4e4e7;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .progress-wrap {
+      width: 100%;
+      height: 6px;
+      background: #3f3f46;
+      border-radius: 99px;
+      overflow: hidden;
+      margin-top: 6px;
+      display: none;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: #ffe066;
+      transition: width 0.25s ease;
+    }
+    .tabs {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 10px;
+    }
+    .tab {
+      flex: 1;
+      padding: 6px 4px;
+      border-radius: 6px;
+      border: 1px solid #3f3f46;
+      background: #27272a;
+      color: #d4d4d8;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: #ffe066;
+      color: #18181b;
+      border-color: #ffe066;
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .grid2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .row { margin-bottom: 9px; }
+    label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+      font-size: 11px;
+      color: #d4d4d8;
+    }
+    select {
+      width: 100%;
+      padding: 6px;
+      border-radius: 6px;
+      border: 1px solid #3f3f46;
+      background: #27272a;
+      color: #f4f4f5;
+      font-size: 12px;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: #ffe066;
+    }
+    .btn-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 9px;
+    }
+    button, .file-btn {
+      flex: 1;
+      padding: 7px 8px;
+      border: none;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .primary { background: #ffe066; color: #18181b; }
+    .secondary { background: #3f3f46; color: #f4f4f5; }
+    .danger { background: #7f1d1d; color: #fecaca; }
+    input[type="file"] { display: none; }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 9px;
+      font-size: 12px;
+      color: #e4e4e7;
+      cursor: pointer;
+    }
+    .check-row input { accent-color: #ffe066; }
+    .offset-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .offset-controls button { padding: 5px 8px; }
+    .offset-val {
+      min-width: 58px;
+      text-align: center;
+      font-weight: 600;
+      color: #ffe066;
+    }
+    .hint {
+      font-size: 11px;
+      color: #a1a1aa;
+      line-height: 1.35;
+      margin-top: 2px;
+    }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Local SRT AI Studio</span>
+    <span class="badge">v3.0</span>
+  </h1>
+
+  <div class="server-bar">
+    <span id="serverDot" class="dot"></span>
+    <span id="serverText">Đang kiểm tra server Python...</span>
+  </div>
+
+  <div id="status" class="status">
+    <div id="statusText">Sẵn sàng.</div>
+    <div id="progressWrap" class="progress-wrap">
+      <div id="progressBar" class="progress-bar"></div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button id="tabAi" class="tab active">Tạo SRT (AI)</button>
+    <button id="tabAuto" class="tab">Auto CC (YT)</button>
+    <button id="tabSrt" class="tab">File .SRT</button>
+  </div>
+
+  <div id="panelAi" class="panel active">
+    <div class="grid2">
+      <div>
+        <label>Model Whisper</label>
+        <select id="whisperModel">
+          <option value="tiny">tiny (siêu nhanh)</option>
+          <option value="base">base (nhanh)</option>
+          <option value="small" selected>small (khuyên dùng)</option>
+          <option value="medium">medium (chuẩn nhất)</option>
+        </select>
+      </div>
+      <div>
+        <label>Ngôn ngữ gốc</label>
+        <select id="sourceLang">
+          <option value="auto" selected>Tự nhận diện</option>
+          <option value="zh">Tiếng Trung</option>
+          <option value="en">Tiếng Anh</option>
+          <option value="ja">Tiếng Nhật</option>
+          <option value="ko">Tiếng Hàn</option>
+        </select>
+      </div>
+    </div>
+    <div class="row">
+      <label>Dịch sang</label>
+      <select id="targetLang">
+        <option value="vi" selected>Tiếng Việt</option>
+        <option value="en">English</option>
+        <option value="zh-CN">中文 (Giản thể)</option>
+      </select>
+    </div>
+    <div class="btn-row">
+      <button id="generateBtn" class="primary">Tạo SRT &amp; Tự nạp</button>
+      <button id="downloadBtn" class="secondary" disabled>Tải .SRT</button>
+    </div>
+    <div class="hint">Chạy <b>start_server.bat</b> (hoặc <code>python server.py</code>) trước khi bấm. File đã tạo sẽ tự lưu cache để lần sau mở ngay trong 0.1s.</div>
+  </div>
+
+  <div id="panelAuto" class="panel">
+    <div class="hint" style="margin-bottom:8px;">
+      Tự bắt và dịch trực tiếp từ nút <b>CC</b> của YouTube (không cần bật server Python).
+    </div>
+  </div>
+
+  <div id="panelSrt" class="panel">
+    <div class="btn-row">
+      <label class="file-btn primary" for="srtFile">Chọn file .SRT</label>
+      <input type="file" id="srtFile" accept=".srt,.txt" />
+      <button id="clearBtn" class="danger">Xóa phụ đề</button>
+    </div>
+    <div class="row">
+      <label><span>Đồng bộ thời gian (Offset)</span></label>
+      <div class="offset-controls">
+        <button id="offsetMinus" class="secondary">-0.5s</button>
+        <div id="offsetVal" class="offset-val">0.0s</div>
+        <button id="offsetPlus" class="secondary">+0.5s</button>
+        <button id="offsetReset" class="secondary">0</button>
+      </div>
+    </div>
+  </div>
+
+  <label class="check-row" style="margin-top:8px;">
+    <input type="checkbox" id="hideNativeCC" checked />
+    <span>Ẩn phụ đề CC gốc của YouTube (tránh đè chữ)</span>
+  </label>
+
+  <div class="btn-row">
+    <button id="toggleBtn" class="secondary">Đang Bật</button>
+    <button id="displayModeBtn" class="secondary">Song ngữ</button>
+  </div>
+
+  <div class="row">
+    <label><span>Cỡ chữ</span><span id="fontSizeVal">22px</span></label>
+    <input type="range" id="fontSize" min="14" max="38" step="1" value="22" />
+  </div>
+  <div class="row">
+    <label><span>Độ mờ nền</span><span id="bgOpacityVal">72%</span></label>
+    <input type="range" id="bgOpacity" min="0" max="95" step="5" value="72" />
+  </div>
+  <div class="row">
+    <label><span>Vị trí từ đáy</span><span id="bottomPctVal">12%</span></label>
+    <input type="range" id="bottomPct" min="2" max="28" step="1" value="12" />
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

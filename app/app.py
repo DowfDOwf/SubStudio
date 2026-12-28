@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -440,14 +440,8 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     src_desc = lang_map.get(source_lang, source_lang or "ngôn ngữ gốc")
     dst_desc = lang_map.get(target_lang, target_lang or "tiếng Việt tự nhiên")
 
-    if bilingual and add_pinyin:
-        format_rule = (
-            "Mỗi block gồm ĐÚNG 3 dòng nội dung:\n"
-            "- Dòng 1: câu gốc (ưu tiên chữ Hán nếu là tiếng Trung).\n"
-            "- Dòng 2: Pinyin có thanh điệu (nếu là tiếng Trung; ngôn ngữ khác có thể bỏ qua dòng này).\n"
-            f"- Dòng 3: bản dịch {dst_desc} tự nhiên, giữ nhất quán tên riêng/thuật ngữ."
-        )
-    elif bilingual:
+    # Always let Python add Pinyin locally via pypinyin (33% fewer output tokens -> much faster & no timeout!)
+    if bilingual:
         format_rule = (
             "Mỗi block gồm ĐÚNG 2 dòng nội dung:\n"
             f"- Dòng 1: câu gốc ({src_desc}).\n"
@@ -465,11 +459,17 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
         "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
     )
 
+    # Strip &t=... timestamp params so Gemini processes full video cleanly
+    clean_url = url
+    m_yt = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url or "")
+    if m_yt:
+        clean_url = f"https://www.youtube.com/watch?v={m_yt.group(1)}"
+
     payload = {
         "contents": [
             {
                 "parts": [
-                    {"file_data": {"file_uri": url}},
+                    {"file_data": {"file_uri": clean_url}},
                     {"text": prompt},
                 ]
             }
@@ -480,7 +480,7 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
 
     # Auto fallback across active free-tier Gemini models if selected model returns 404
     candidates = []
-    for m in [gemini_model, "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite"]:
+    for m in [gemini_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]:
         if m and m not in candidates:
             candidates.append(m)
 
@@ -497,7 +497,7 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=240) as resp:
+            with urllib.request.urlopen(req, timeout=420) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as he:
@@ -509,6 +509,9 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
             last_err = RuntimeError(f"Gemini API lỗi HTTP {he.code}: {detail}")
             if he.code not in (404, 429, 500, 503):
                 raise last_err from he
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as net_err:
+            last_err = RuntimeError(f"Gemini ({model_id}) timeout/mạng: {net_err}")
+            continue
 
     if data is None:
         raise last_err or RuntimeError("Không gọi được Gemini API.")
@@ -520,6 +523,21 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     cue_count = len(re.findall(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}", srt_text))
     if cue_count == 0:
         raise RuntimeError("Gemini không trả về định dạng SRT hợp lệ.")
+
+    if bilingual and add_pinyin and HAS_PINYIN:
+        rebuilt = []
+        for block in re.split(r"\r?\n\r?\n", srt_text.strip()):
+            lines = [l.rstrip() for l in block.splitlines()]
+            if len(lines) >= 3 and "-->" in lines[1]:
+                txt_lines = [l.strip() for l in lines[2:] if l.strip()]
+                if len(txt_lines) == 2:
+                    py = to_pinyin_line(txt_lines[0])
+                    if py:
+                        rebuilt.append("\n".join([lines[0], lines[1], txt_lines[0], py, txt_lines[1]]))
+                        continue
+            rebuilt.append(block)
+        srt_text = "\n\n".join(rebuilt)
+
     title = _fetch_youtube_title_oembed(url)
     return srt_text.strip() + "\n", title, cue_count
 

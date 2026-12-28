@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -460,6 +460,26 @@ def _fetch_youtube_title_oembed(url):
         return sanitize_filename(m.group(1) if m else "youtube_video")
 
 
+
+_VI_DIACRITIC_RE = re.compile(r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]", re.IGNORECASE)
+
+
+def _is_mostly_non_vietnamese(lines):
+    sample = [l.strip() for l in lines if l and re.search(r"[A-Za-z]", l)][:40]
+    if len(sample) < 3:
+        return False
+    without_vi = sum(1 for l in sample if not _VI_DIACRITIC_RE.search(l))
+    return (without_vi / len(sample)) >= 0.6
+
+
+def _ts_to_ms(ts):
+    m = re.match(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})$", (ts or "").strip())
+    if not m:
+        return None
+    h, mi, s, ms = map(int, m.groups())
+    return ((h * 3600) + (mi * 60) + s) * 1000 + ms
+
+
 def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, target_lang, bilingual, add_pinyin):
     lang_map = {
         "vi": "tiếng Việt tự nhiên",
@@ -474,6 +494,15 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     dst_desc = lang_map.get(target_lang, target_lang or "tiếng Việt tự nhiên")
 
     # Always let Python add Pinyin locally via pypinyin (33% fewer output tokens -> much faster & no timeout!)
+    vi_strict = ""
+    if target_lang == "vi":
+        vi_strict = (
+            "\n5. QUAN TRỌNG: Bản dịch BẮT BUỘC phải là tiếng Việt CÓ DẤU. "
+            "TUYỆT ĐỐI KHÔNG dịch sang tiếng Anh, KHÔNG chép lại phụ đề tiếng Anh có sẵn trên YouTube.\n"
+            "Ví dụ định dạng chuẩn:\n"
+            "1\n00:00:01,000 --> 00:00:03,500\n他家小杰和我孩子同岁。\n"
+            "Tiểu Kiệt nhà anh ấy bằng tuổi con tôi."
+        )
     if bilingual:
         format_rule = (
             "Mỗi block gồm ĐÚNG 2 dòng nội dung:\n"
@@ -487,9 +516,10 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
         "Hãy nghe toàn bộ lời thoại trong video YouTube này và tạo phụ đề định dạng chuẩn SRT (.srt).\n"
         "Yêu cầu bắt buộc:\n"
         "1. Chia câu ngắn gọn dễ đọc (mỗi câu khoảng 2–4 giây, không dồn câu quá dài).\n"
-        "2. Giữ timestamp chính xác định dạng HH:MM:SS,mmm --> HH:MM:SS,mmm.\n"
+        "2. Giữ timestamp chính xác định dạng HH:MM:SS,mmm --> HH:MM:SS,mmm và tăng dần liên tục (không quay ngược về 00:00:00).\n"
         f"3. {format_rule}\n"
         "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
+        + vi_strict
     )
 
     # Strip &t=... timestamp params so Gemini processes full video cleanly
@@ -498,7 +528,12 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     if m_yt:
         clean_url = f"https://www.youtube.com/watch?v={m_yt.group(1)}"
 
+    sys_text = (
+        f"Bạn là chuyên gia làm phụ đề phim. Mọi dòng bản dịch PHẢI viết bằng {dst_desc}. "
+        + ("TUYỆT ĐỐI KHÔNG trả về tiếng Anh dù video YouTube có phụ đề hoặc tiêu đề tiếng Anh." if target_lang == "vi" else "")
+    ).strip()
     payload = {
+        "systemInstruction": {"parts": [{"text": sys_text}]},
         "contents": [
             {
                 "parts": [
@@ -559,18 +594,59 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
         logging.warning("Gemini non-SRT reply (%s): %s", model_id, preview)
         raise RuntimeError(f"Gemini không trả về định dạng SRT hợp lệ. Phản hồi: {preview or '(trống)'}")
 
-    if bilingual and add_pinyin and HAS_PINYIN:
+    # Parse blocks cleanly, re-index 1..N, check timestamp resets, and guard against English output when target_lang == "vi"
+    parsed_cues = []
+    ts_resets = 0
+    prev_start = -1
+    for block in re.split(r"\r?\n\r?\n", srt_text.strip()):
+        lines = [l.rstrip() for l in block.splitlines() if l.strip()]
+        ts_idx = next((i for i, l in enumerate(lines) if "-->" in l), -1)
+        if ts_idx == -1 or ts_idx + 1 >= len(lines):
+            continue
+        ts_line = lines[ts_idx].strip()
+        txt_lines = [l.strip() for l in lines[ts_idx + 1:] if l.strip()]
+        m_start = re.match(r"^(\d{2}:\d{2}:\d{2},\d{3})\s*-->", ts_line)
+        if m_start:
+            st_ms = _ts_to_ms(m_start.group(1))
+            if st_ms is not None and prev_start >= 0 and st_ms + 5000 < prev_start:
+                ts_resets += 1
+            if st_ms is not None:
+                prev_start = st_ms
+        parsed_cues.append((ts_line, txt_lines))
+
+    if parsed_cues:
+        cue_count = len(parsed_cues)
+        if ts_resets > 0:
+            log_ui(f"[Cảnh báo] Gemini bị lặp/nhảy lùi mốc thời gian ({ts_resets} lần) do video dài — nên kiểm tra đoạn cuối hoặc dùng Whisper.")
+
+        # Guard: if user asked for Vietnamese but Gemini output English (common on YouTube videos with English CC)
+        if target_lang == "vi":
+            trans_candidates = [
+                (tl[1] if (bilingual and len(tl) >= 2) else tl[0])
+                for _, tl in parsed_cues if tl
+            ]
+            if _is_mostly_non_vietnamese(trans_candidates):
+                log_ui("[Gemini AI] Phát hiện bản dịch lẫn tiếng Anh -> tự dịch lại sang Tiếng Việt...")
+                src_for_tr = source_lang if source_lang not in ("auto", "", None) else "auto"
+                if bilingual:
+                    src_lines = [tl[0] for _, tl in parsed_cues if tl]
+                    vi_lines = translate_batch(src_lines, target_lang="vi", source_lang=src_for_tr)
+                    for idx_c, ((ts_line, tl), vi_txt) in enumerate(zip(parsed_cues, vi_lines)):
+                        parsed_cues[idx_c] = (ts_line, [tl[0], vi_txt])
+                else:
+                    raw_lines = [tl[0] for _, tl in parsed_cues if tl]
+                    vi_lines = translate_batch(raw_lines, target_lang="vi", source_lang="auto")
+                    for idx_c, ((ts_line, _), vi_txt) in enumerate(zip(parsed_cues, vi_lines)):
+                        parsed_cues[idx_c] = (ts_line, [vi_txt])
+
         rebuilt = []
-        for block in re.split(r"\r?\n\r?\n", srt_text.strip()):
-            lines = [l.rstrip() for l in block.splitlines()]
-            if len(lines) >= 3 and "-->" in lines[1]:
-                txt_lines = [l.strip() for l in lines[2:] if l.strip()]
-                if len(txt_lines) == 2:
-                    py = to_pinyin_line(txt_lines[0])
-                    if py:
-                        rebuilt.append("\n".join([lines[0], lines[1], txt_lines[0], py, txt_lines[1]]))
-                        continue
-            rebuilt.append(block)
+        for num, (ts_line, txt_lines) in enumerate(parsed_cues, start=1):
+            if bilingual and add_pinyin and HAS_PINYIN and len(txt_lines) == 2:
+                py = to_pinyin_line(txt_lines[0])
+                if py:
+                    rebuilt.append("\n".join([str(num), ts_line, txt_lines[0], py, txt_lines[1]]))
+                    continue
+            rebuilt.append("\n".join([str(num), ts_line] + txt_lines))
         srt_text = "\n\n".join(rebuilt)
 
     title = _fetch_youtube_title_oembed(url)

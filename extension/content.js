@@ -166,11 +166,26 @@
   function isPinyinLine(line) {
     if (!line) return false;
     if (/[\u4e00-\u9fff]/.test(line)) return false;
-    return /[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(line);
+    // Any Vietnamese-specific letter/tone immediately disqualifies Pinyin
+    if (/[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(line)) return false;
+    // Strong Pinyin-only tone marks (macron/caron/umlaut)
+    if (/[āǎēěīǐōǒūǔǖǘǚǜ]/.test(line)) return true;
+    // Weak tone marks only count if line is short and has no punctuation typical of sentences
+    return /[áàéèíìóòúù]/.test(line) && !/[,;!?"]/.test(line) && line.split(/\s+/).length <= 12;
   }
 
   function classifyCueLines(lines) {
     if (!lines || lines.length === 0) return [];
+    // Auto CC mode ALWAYS outputs [source_text, translated_text] — never Pinyin
+    if (state.mode === "auto") {
+      if (lines.length >= 2) {
+        return [
+          { role: "zh", text: lines[0] },
+          { role: "vi", text: lines.slice(1).join(" ") },
+        ];
+      }
+      return [{ role: "zh", text: lines[0] }];
+    }
     if (lines.length >= 3) {
       return [
         { role: "zh", text: lines[0] },
@@ -476,9 +491,11 @@
     lastLiveRaw = raw;
 
     const target = state.targetLang || "vi";
-    const key = `${target}|${raw}`;
+    const normRaw = raw.replace(/\s+/g, " ").trim();
+    const key = `${target}|${normRaw}`;
     if (liveLocalCache.has(key)) {
       liveTranslated = liveLocalCache.get(key);
+      lastRenderKey = "";
       return;
     }
 
@@ -507,7 +524,7 @@
           }
         }
       );
-    }, 100);
+    }, 25);
   }
 
   function startCaptionObserver() {

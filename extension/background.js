@@ -1,20 +1,31 @@
-// Handles live CC translation (CORS-free) with automatic multi-endpoint fallback
+// Handles live CC translation (CORS-free) with parallel Google race + fast timeout
 const translateCache = new Map();
-const MAX_CACHE = 1000;
+const MAX_CACHE = 1500;
 
-async function tryGoogleGtx(text, targetLang, sourceLang, client) {
+async function fetchWithTimeout(url, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function tryGoogleClient(text, targetLang, sourceLang, client) {
   const url =
     `https://translate.googleapis.com/translate_a/single?client=${client}` +
     `&sl=${encodeURIComponent(sourceLang)}` +
     `&tl=${encodeURIComponent(targetLang)}` +
     `&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url);
+  const res = await fetchWithTimeout(url, 2000);
   if (!res.ok) throw new Error(`Google(${client}) HTTP ${res.status}`);
   const data = await res.json();
   if (Array.isArray(data?.[0])) {
-    return data[0].map((item) => item?.[0] || "").join("").trim();
+    const out = data[0].map((item) => item?.[0] || "").join("").trim();
+    if (out) return out;
   }
-  throw new Error(`Google(${client}) empty response`);
+  throw new Error(`Google(${client}) empty`);
 }
 
 async function tryMyMemory(text, targetLang, sourceLang) {
@@ -22,7 +33,7 @@ async function tryMyMemory(text, targetLang, sourceLang) {
   const url =
     `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}` +
     `&langpair=${encodeURIComponent(`${sl}|${targetLang}`)}`;
-  const res = await fetch(url);
+  const res = await fetchWithTimeout(url, 2500);
   if (!res.ok) throw new Error(`MyMemory HTTP ${res.status}`);
   const data = await res.json();
   const translated = (data?.responseData?.translatedText || "").trim();
@@ -33,32 +44,21 @@ async function tryMyMemory(text, targetLang, sourceLang) {
 }
 
 async function translateText(text, targetLang = "vi", sourceLang = "auto") {
-  const clean = (text || "").trim();
+  const clean = (text || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
   const cacheKey = `${sourceLang}->${targetLang}|${clean}`;
   if (translateCache.has(cacheKey)) return translateCache.get(cacheKey);
 
   let translated = "";
-  let lastErr = null;
-  const strategies = [
-    () => tryGoogleGtx(clean, targetLang, sourceLang, "gtx"),
-    () => tryGoogleGtx(clean, targetLang, sourceLang, "dict-chrome-ex"),
-    () => tryMyMemory(clean, targetLang, sourceLang),
-  ];
-
-  for (const fn of strategies) {
-    try {
-      const out = await fn();
-      if (out) {
-        translated = out;
-        break;
-      }
-    } catch (err) {
-      lastErr = err;
-    }
+  try {
+    // Race two Google endpoints in parallel so whichever responds first wins immediately
+    translated = await Promise.any([
+      tryGoogleClient(clean, targetLang, sourceLang, "gtx"),
+      tryGoogleClient(clean, targetLang, sourceLang, "dict-chrome-ex"),
+    ]);
+  } catch (_err) {
+    translated = await tryMyMemory(clean, targetLang, sourceLang);
   }
-
-  if (!translated) throw lastErr || new Error("All translators failed");
 
   if (translateCache.size >= MAX_CACHE) {
     translateCache.delete(translateCache.keys().next().value);

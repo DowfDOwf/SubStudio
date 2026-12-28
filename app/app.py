@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.2"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -134,6 +134,13 @@ def detect_device():
     try:
         import ctranslate2
         if ctranslate2.get_cuda_device_count() > 0:
+            if sys.platform == "win32":
+                import ctypes
+                try:
+                    ctypes.WinDLL("cublas64_12.dll")
+                except OSError:
+                    logging.warning("CUDA GPU detected but cublas64_12.dll missing -> falling back to CPU (int8)")
+                    return "cpu", "int8"
             return "cuda", "float16"
     except Exception:
         pass
@@ -591,8 +598,22 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
         model = get_whisper_model(model_name)
         UI_QUEUE.put(("refresh_ram", None))
 
+        global DEVICE, COMPUTE_TYPE
         lang_arg = None if source_lang in ("auto", "", None) else source_lang
-        segments, info = transcribe_with_vad_fallback(model, audio_path, lang_arg)
+        try:
+            segments, info = transcribe_with_vad_fallback(model, audio_path, lang_arg)
+            segments = list(segments)
+        except Exception as tr_exc:
+            if DEVICE == "cuda" and any(k in str(tr_exc).lower() for k in ("cublas", "cudnn", "cuda", "dll")):
+                log_ui(f"[CUDA] Thiếu thư viện GPU ({tr_exc}) → tự chuyển sang CPU (int8)...")
+                DEVICE, COMPUTE_TYPE = "cpu", "int8"
+                unload_models()
+                model = get_whisper_model(model_name)
+                UI_QUEUE.put(("refresh_ram", None))
+                segments, info = transcribe_with_vad_fallback(model, audio_path, lang_arg)
+                segments = list(segments)
+            else:
+                raise
         duration = max(1.0, float(info.duration or 1.0))
 
         raw_cues = []

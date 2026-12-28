@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.4"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -411,8 +411,41 @@ def _is_youtube_url(url):
 
 def _strip_code_fences(text):
     text = (text or "").strip()
-    m = re.match(r"^```(?:srt|txt)?\s*\n([\s\S]*?)\n```$", text, re.I)
+    m = re.search(r"```(?:srt|txt)?\s*\n([\s\S]*?)\n```", text, re.I)
     return m.group(1).strip() if m else text
+
+
+def _normalize_srt_timestamp(ts):
+    ts = ts.strip().replace(".", ",")
+    if re.match(r"^\d{1,2}:\d{2}:\d{2},\d{1,3}$", ts):
+        h, m, rest = ts.split(":")
+        s, ms = rest.split(",")
+        return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{ms.ljust(3, '0')[:3]}"
+    if re.match(r"^\d{1,2}:\d{2}:\d{2}$", ts):
+        h, m, s = ts.split(":")
+        return f"{int(h):02d}:{int(m):02d}:{int(s):02d},000"
+    if re.match(r"^\d{1,2}:\d{2},\d{1,3}$", ts):
+        m, rest = ts.split(":")
+        s, ms = rest.split(",")
+        return f"00:{int(m):02d}:{int(s):02d},{ms.ljust(3, '0')[:3]}"
+    if re.match(r"^\d{1,2}:\d{2}$", ts):
+        m, s = ts.split(":")
+        return f"00:{int(m):02d}:{int(s):02d},000"
+    return None
+
+
+def _normalize_gemini_srt(text):
+    def repl(m):
+        a = _normalize_srt_timestamp(m.group(1))
+        b = _normalize_srt_timestamp(m.group(2))
+        if a and b:
+            return f"{a} --> {b}"
+        return m.group(0)
+    return re.sub(
+        r"(\d{1,2}:\d{2}(?::\d{2})?(?:[,.]\d{1,3})?)\s*(?:-->|–>|->|-)\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[,.]\d{1,3})?)",
+        repl,
+        text,
+    )
 
 
 def _fetch_youtube_title_oembed(url):
@@ -519,10 +552,12 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     cands = data.get("candidates") or []
     parts = (cands[0].get("content", {}).get("parts") or []) if cands else []
     raw_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-    srt_text = _strip_code_fences(raw_text)
-    cue_count = len(re.findall(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}", srt_text))
+    srt_text = _normalize_gemini_srt(_strip_code_fences(raw_text))
+    cue_count = len(re.findall(r"\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}", srt_text))
     if cue_count == 0:
-        raise RuntimeError("Gemini không trả về định dạng SRT hợp lệ.")
+        preview = (raw_text or "").replace("\n", " ")[:220]
+        logging.warning("Gemini non-SRT reply (%s): %s", model_id, preview)
+        raise RuntimeError(f"Gemini không trả về định dạng SRT hợp lệ. Phản hồi: {preview or '(trống)'}")
 
     if bilingual and add_pinyin and HAS_PINYIN:
         rebuilt = []

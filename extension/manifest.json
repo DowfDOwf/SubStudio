@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SubStudio — Bilingual SRT & AI Subtitles",
-  "version": "1.4.2",
+  "version": "1.4.4",
   "description": "Hiển thị phụ đề song ngữ (Trung–Việt/đa ngôn ngữ) trên YouTube và video HTML5 bằng file .SRT, tự dịch CC hoặc app SubStudio.",
   "icons": {
     "16": "icons/icon16.png",

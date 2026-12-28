@@ -577,19 +577,35 @@
       return true;
     }
 
+    if (site === "youtube") {
+      // YouTube native CC container is intentionally hidden with opacity:0 by SubStudio
+      const segs = document.querySelectorAll(".ytp-caption-window-container .ytp-caption-segment");
+      if (segs && segs.length > 0) {
+        const ytText = Array.from(segs)
+          .map((e) => (e.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        if (ytText) return ytText;
+      }
+    }
+
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
       if (els && els.length > 0) {
-        const filtered = Array.from(els).filter(isLikelySubtitleEl);
+        const isKnownSub = sel.includes("ytp-caption") || sel.includes("bpx-player-subtitle") || sel.includes("player-timedtext") || sel.includes("txp_subtitle") || sel.includes("iqp-subtitle");
+        const filtered = isKnownSub
+          ? Array.from(els).filter((e) => !e.closest(`#${OVERLAY_ID}`))
+          : Array.from(els).filter(isLikelySubtitleEl);
         if (filtered.length === 0) continue;
         // Prefer leaf elements so parent+child don't duplicate text
         const leaves = filtered.filter((e) => !filtered.some((other) => other !== e && e.contains(other)));
         const text = leaves
-          .map((e) => (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim())
-          .filter((t) => t && t.length <= 120 && !MENU_NOISE_RE.test(t) && !/^(CC|HD|4K|720P|1080P|VIP|\d+:\d+)$/i.test(t))
+          .map((e) => (isKnownSub ? (e.textContent || "") : (e.innerText || e.textContent || "")).replace(/\s+/g, " ").trim())
+          .filter((t) => t && t.length <= 160 && (isKnownSub || (!MENU_NOISE_RE.test(t) && !/^(CC|HD|4K|720P|1080P|VIP|\d+:\d+)$/i.test(t))))
           .join(" ")
           .trim();
-        if (text && text.length <= 160 && !MENU_NOISE_RE.test(text)) return text;
+        if (text && text.length <= 240 && (isKnownSub || !MENU_NOISE_RE.test(text))) return text;
       }
     }
 

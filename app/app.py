@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.3.7"
+APP_VERSION = "1.3.8"
 HOST = "127.0.0.1"
 PORT = 8765
 

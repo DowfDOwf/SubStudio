@@ -536,8 +536,9 @@
       "[class*='ykplayer-subtitle']",
       "[class*='h5player-subtitle']",
       ".yk-subtitle",
-      "[class*='subtitle' i]",
-      "[class*='caption' i]",
+      "[class*='subtitle-item' i]",
+      "[class*='subtitle-line' i]",
+      "[class*='subtitle-text' i]",
       "[class*='cc-text' i]",
     ],
     mgtv: [
@@ -562,21 +563,33 @@
     const site = getSiteKey();
     const selectors = SITE_CAPTION_SELECTORS[site] || SITE_CAPTION_SELECTORS.generic;
 
+    const MENU_NOISE_RE = /(Lồng tiếng|Thuyết Minh|Dịch tự động|Bahasa Melayu|Bahasa Indonesia|Português|Español|简体中文|繁體中文|ภาษาไทย|한국어|Tiếng Anh|Tiếng Việt|Phụ đề\s)/i;
+    const BAD_ANCESTOR_SEL = `#${OVERLAY_ID}, button, [role='button'], ul, li, select, option, nav, header, [class*='menu' i], [class*='setting' i], [class*='popup' i], [class*='dropdown' i], [class*='dialog' i], [class*='picker' i], [class*='panel-list' i], [class*='control' i], [class*='toolbar' i]`;
+
+    function isLikelySubtitleEl(e) {
+      if (!e || e.closest(BAD_ANCESTOR_SEL)) return false;
+      const st = getComputedStyle(e);
+      if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) return false;
+      const r = e.getBoundingClientRect();
+      if (r.width < 12 || r.height < 8) return false;
+      // Exclude big container blocks (like full subtitle-selector panels)
+      if (r.height > 180 || e.children.length > 4) return false;
+      return true;
+    }
+
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
       if (els && els.length > 0) {
-        const filtered = Array.from(els).filter((e) => {
-          if (e.closest(`#${OVERLAY_ID}`)) return false;
-          if (e.closest("button, [role='button'], [class*='menu'], [class*='setting'], [class*='panel-list']")) return false;
-          const r = e.getBoundingClientRect();
-          return r.width > 10 && r.height > 8;
-        });
-        const text = filtered
+        const filtered = Array.from(els).filter(isLikelySubtitleEl);
+        if (filtered.length === 0) continue;
+        // Prefer leaf elements so parent+child don't duplicate text
+        const leaves = filtered.filter((e) => !filtered.some((other) => other !== e && e.contains(other)));
+        const text = leaves
           .map((e) => (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim())
-          .filter((t) => t && !/^(CC|HD|4K|720P|1080P|VIP|\d+:\d+)$/i.test(t))
+          .filter((t) => t && t.length <= 120 && !MENU_NOISE_RE.test(t) && !/^(CC|HD|4K|720P|1080P|VIP|\d+:\d+)$/i.test(t))
           .join(" ")
           .trim();
-        if (text && text.length <= 240) return text;
+        if (text && text.length <= 160 && !MENU_NOISE_RE.test(text)) return text;
       }
     }
 
@@ -590,13 +603,13 @@
         const hits = [];
         for (const el of nodes) {
           if (el.children.length > 2) continue;
-          if (el.closest(`#${OVERLAY_ID}, button, [role='button'], nav, header, [class*='control'], [class*='toolbar'], [class*='menu']`)) continue;
+          if (!isLikelySubtitleEl(el)) continue;
           const r = el.getBoundingClientRect();
           if (r.width < 20 || r.height < 10 || r.bottom > vr.bottom + 8 || r.top < vr.top + vr.height * 0.62) continue;
           const centerX = (r.left + r.right) / 2;
           if (centerX < vr.left + vr.width * 0.15 || centerX > vr.right - vr.width * 0.15) continue;
           const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-          if (!txt || txt.length < 2 || txt.length > 160) continue;
+          if (!txt || txt.length < 2 || txt.length > 120 || MENU_NOISE_RE.test(txt)) continue;
           if (/^(\d{1,2}:\d{2}|\d+(\.\d+)?X|720P|1080P|4K|HD|CC|VIP|Cài đặt)$/i.test(txt)) continue;
           if (el.children.length === 0 || txt.length <= 60) hits.push({ el, txt, top: r.top });
         }

@@ -1,38 +1,23 @@
-# SubStudio (v1.3.1)
+# SubStudio (Desktop v1.4.6 · Extension v1.4.3)
 
-Ứng dụng Desktop Windows tạo phụ đề AI **Hán–Pinyin–Việt** kết hợp **Chrome Extension luyện nghe & Shadowing (Manifest V3)** — chạy cục bộ hoặc qua **Gemini AI Auto**, tối ưu riêng cho người Việt học tiếng Trung.
+Công cụ mã nguồn mở miễn phí hỗ trợ **người Việt học tiếng Trung qua video**, gồm ứng dụng Desktop Windows tạo phụ đề AI **Hán – Pinyin – Việt** và **Chrome Extension luyện nghe & Shadowing (Manifest V3)**.
 
-## Tổng hợp toàn bộ tính năng (v1.3.1)
+## Tính năng chính
 
-### Ứng dụng Desktop Windows (`app/`)
-- **Giao diện hiện đại (CustomTkinter)**: nền tối `#0f1117`, điểm nhấn vàng `#facc15`, 3 mục rõ ràng (**Tạo phụ đề**, **Lịch sử & Cache**, **Cài đặt**).
-- **Gemini AI Auto (BYOK)**: dán API Key miễn phí từ Google AI Studio trong *Cài đặt* → gửi thẳng link YouTube sang Gemini để tạo `.srt` nhanh, **không cần `yt-dlp`**; tự dự phòng về **Faster-Whisper offline** khi không có key hoặc gặp lỗi.
-- **Faster-Whisper Offline + CUDA/CPU tự động**: hỗ trợ `tiny / base / small / medium`, tự phát hiện GPU NVIDIA (`float16`) hoặc CPU (`int8`), tự giải phóng RAM sau 10 phút nghỉ.
-- **Vá lỗi ổn định**:
-  - Khắc phục lỗi thiếu `silero_vad_v6.onnx` (`--collect-data faster_whisper --collect-data ctranslate2 --collect-all customtkinter` + fallback `vad_filter=False`).
-  - Xoay vòng 5 chế độ `player_client` của `yt-dlp` (`mặc định` → `android` → `ios` → `default` → `tv + mweb`) kèm hỗ trợ `cookies.txt` tùy chọn trong `%LOCALAPPDATA%\SubStudio\`.
-- **Chuẩn app Windows**: System Tray (`X` thu xuống khay hệ thống), Single-Instance Lock cổng `127.0.0.1:8765`, bộ cài Inno Setup **`SubStudio-Setup-1.3.1.exe`**.
+### Ứng dụng Desktop Windows (`app/` — v1.4.6)
+- **Giao diện Dark-Gold hiện đại (CustomTkinter)**: nền tối `#0f1117`, điểm nhấn vàng `#facc15`, 3 mục rõ ràng (**Tạo phụ đề**, **Lịch sử & Cache**, **Cài đặt**).
+- **Gemini AI Auto (BYOK)**:
+  - Nhập API Key miễn phí từ [Google AI Studio](https://aistudio.google.com/apikey) trong **Cài đặt** để gửi thẳng link YouTube công khai sang Gemini tạo `.srt` nhanh mà **không cần `yt-dlp`**.
+  - Mặc định **`gemini-3.5-flash-lite`**, tự chuyển dự phòng qua các model khác (`gemini-3.1-flash-lite`, `gemini-3.6-flash`, `gemini-3.8-flash`) khi gặp lỗi `404`, `429`, `500`, `503` hoặc timeout (giới hạn chờ 420 giây).
+  - **Tự thêm Pinyin cục bộ bằng `pypinyin`** để giảm ~35% token đầu ra và tăng tốc xử lý.
+  - **Khóa chặt tiếng Việt**: sử dụng `systemInstruction` kèm cơ chế tự kiểm tra và **tự dịch lại từ dòng tiếng Trung sang tiếng Việt** nếu Gemini trả nhầm tiếng Anh (hay gặp trên video có sẵn CC tiếng Anh).
+  - **Bóc tách SRT linh hoạt**: tự xử lý code fence markdown, chuẩn hóa timestamp (`MM:SS`, `HH:MM:SS`, `->`/`-` → `HH:MM:SS,mmm --> HH:MM:SS,mmm`), tự đánh lại số thứ tự `1..N`, cảnh báo nếu video dài bị lặp/nhảy lùi mốc thời gian và in preview phản hồi gốc nếu lỗi định dạng.
+- **Faster-Whisper Offline + Tự động CUDA/CPU**:
+  - Hỗ trợ model `tiny / base / small / medium`.
+  - Tự kiểm tra `cublas64_12.dll` trên Windows để chọn GPU NVIDIA (`float16`) hoặc CPU (`int8`), tự fallback về CPU nếu CUDA lỗi, tự giải phóng RAM sau 10 phút không dùng.
+  - Xoay vòng 5 chế độ `player_client` của `yt-dlp` và hỗ trợ `cookies.txt` tùy chọn trong `%LOCALAPPDATA%\SubStudio\`.
+- **Chuẩn phần mềm Windows**: thu gọn xuống System Tray, khóa đơn tiến trình (cổng `http://127.0.0.1:8765`), bộ cài Inno Setup **`SubStudio-Setup-1.4.6.exe`** với icon chuẩn cho Desktop, Start Menu, Taskbar và Installed Apps.
 
-### Chrome Extension (`extension/` — Manifest V3)
-- **Phụ đề 3 dòng chuẩn Hán – Pinyin – Việt**: tự phân tách màu **chữ Hán (trắng)**, **Pinyin (xanh nhạt)**, **tiếng Việt (vàng)**; chuyển nhanh 4 chế độ (`Hán–Pinyin–Việt` / `Song ngữ` / `Chỉ bản dịch` / `Chỉ chữ gốc`).
-- **Auto CC tốc độ cao**: đua song song 2 endpoint Google (`gtx` + `dict-chrome-ex`, timeout 2 giây, dự phòng `MyMemory`), debounce `25ms`, chuẩn hóa cache cục bộ và **cố định dòng dịch màu vàng đúng cỡ chữ** (không còn nhận nhầm tiếng Việt thành Pinyin).
-- **Phím tắt Shadowing & Auto-Pause**: `A` (câu trước), `S` (lặp câu hiện tại), `D` (câu sau), `P` (bật/tắt Pinyin), `H` (ẩn/hiện phụ đề) + tự dừng cuối mỗi câu.
-- **Sổ tay Từ vựng & Xuất CSV (Anki)**: rê chuột lên phụ đề để bấm **↺ Lặp / Copy / ★ Lưu**, lưu cục bộ trong tab **Từ vựng** và xuất **CSV (UTF-8 BOM)**.
-- **Đồng bộ giao diện Dark-Gold** với app Desktop.
-
-## Cách tải & cài đặt (cho người dùng)
-1. Vào mục **Releases** bên phải trang GitHub này.
-2. Tải **`SubStudio-Setup-1.3.1.exe`** và cài như phần mềm Windows bình thường.
-3. Tải **`SubStudio-Extension-CWS.zip`**, giải nén rồi nạp *Load unpacked* trong `chrome://extensions` (hoặc cài từ Chrome Web Store khi đã xuất bản).
-
-## Phát hành bản mới (cho nhà phát triển)
-```powershell
-git add .
-git commit -m "Release SubStudio v1.3.1 (All-in-One)"
-git push origin main
-git tag v1.3.1
-git push origin v1.3.1
-```
-
-## Lưu ý bản quyền & đóng góp
-SubStudio là công cụ mã nguồn mở miễn phí phục vụ học tập; người dùng tự chịu trách nhiệm với nội dung/link video mình xử lý.
+### Chrome Extension (`extension/` — Manifest V3 · v1.4.3)
+- **Phụ đề 3 dòng chuẩn Hán – Pinyin – Việt**: tự tách màu **chữ Hán (trắng)**, **Pinyin (xanh nhạt)**, **tiếng Việt (vàng)**; hỗ trợ 4 chế độ hiển thị (`Hán–Pinyin–Việt` / `Song ngữ` / `Chỉ bản dịch` / `Chỉ chữ gốc`).
+- **Universal

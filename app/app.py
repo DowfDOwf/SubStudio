@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import filedialog, messagebox
 
@@ -33,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -84,11 +85,14 @@ logging.basicConfig(
 )
 
 DEFAULT_CONFIG = {
+    "engine": "auto",  # auto | gemini | whisper
+    "gemini_api_key": "",
+    "gemini_model": "gemini-2.5-flash",
     "model": "small",
     "source_lang": "auto",
     "target_lang": "vi",
     "bilingual": True,
-    "add_pinyin": False,
+    "add_pinyin": True,
     "auto_unload_minutes": 10,
     "minimize_to_tray": True,
 }
@@ -312,9 +316,9 @@ def download_audio(url, job_id):
     strategies = [
         ("mặc định", None, False),
         ("android", ["android"], False),
-        ("tv + mweb", ["tv", "mweb", "web_safari"], False),
-        ("default (bỏ sdkless)", ["default", "-android_sdkless", "-web_embedded"], True),
         ("ios", ["ios"], True),
+        ("default (bỏ sdkless)", ["default", "-android_sdkless", "-web_embedded"], True),
+        ("tv + mweb", ["tv", "mweb", "web_safari"], False),
     ]
 
     last_err = None
@@ -366,7 +370,7 @@ def download_audio(url, job_id):
             err_str = str(exc)
             logging.warning("yt-dlp strategy '%s' failed: %s", label, err_str)
             # Chỉ tiếp tục thử client khác nếu là lỗi 403 / format / SABR
-            if not any(k in err_str.lower() for k in ("403", "forbidden", "format", "sabr", "sign in", "bot")):
+            if not any(k in err_str.lower() for k in ("403", "forbidden", "format", "sabr", "sign in", "bot", "drm")):
                 break
 
     if last_err and "403" in str(last_err):
@@ -394,11 +398,117 @@ def transcribe_with_vad_fallback(model, audio_path, lang_arg):
         raise
 
 
-def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingual, add_pinyin=False, is_local_file=False):
+def _is_youtube_url(url):
+    return bool(re.search(r"(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)", url or "", re.I))
+
+
+def _strip_code_fences(text):
+    text = (text or "").strip()
+    m = re.match(r"^```(?:srt|txt)?\s*\n([\s\S]*?)\n```$", text, re.I)
+    return m.group(1).strip() if m else text
+
+
+def _fetch_youtube_title_oembed(url):
+    try:
+        oembed = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url, safe='')}&format=json"
+        req = urllib.request.Request(oembed, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return sanitize_filename(data.get("title") or "youtube_video")
+    except Exception:
+        m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,15})", url or "")
+        return sanitize_filename(m.group(1) if m else "youtube_video")
+
+
+def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, target_lang, bilingual, add_pinyin):
+    lang_map = {
+        "vi": "tiếng Việt tự nhiên",
+        "en": "English",
+        "zh-CN": "简体中文",
+        "zh": "tiếng Trung",
+        "ja": "tiếng Nhật",
+        "ko": "tiếng Hàn",
+        "auto": "ngôn ngữ gốc trong video",
+    }
+    src_desc = lang_map.get(source_lang, source_lang or "ngôn ngữ gốc")
+    dst_desc = lang_map.get(target_lang, target_lang or "tiếng Việt tự nhiên")
+
+    if bilingual and add_pinyin:
+        format_rule = (
+            "Mỗi block gồm ĐÚNG 3 dòng nội dung:\n"
+            "- Dòng 1: câu gốc (ưu tiên chữ Hán nếu là tiếng Trung).\n"
+            "- Dòng 2: Pinyin có thanh điệu (nếu là tiếng Trung; ngôn ngữ khác có thể bỏ qua dòng này).\n"
+            f"- Dòng 3: bản dịch {dst_desc} tự nhiên, giữ nhất quán tên riêng/thuật ngữ."
+        )
+    elif bilingual:
+        format_rule = (
+            "Mỗi block gồm ĐÚNG 2 dòng nội dung:\n"
+            f"- Dòng 1: câu gốc ({src_desc}).\n"
+            f"- Dòng 2: bản dịch {dst_desc} tự nhiên, giữ nhất quán tên riêng/thuật ngữ."
+        )
+    else:
+        format_rule = f"Mỗi block gồm 1 dòng bản dịch {dst_desc} tự nhiên."
+
+    prompt = (
+        "Hãy nghe toàn bộ lời thoại trong video YouTube này và tạo phụ đề định dạng chuẩn SRT (.srt).\n"
+        "Yêu cầu bắt buộc:\n"
+        "1. Chia câu ngắn gọn dễ đọc (mỗi câu khoảng 2–4 giây, không dồn câu quá dài).\n"
+        "2. Giữ timestamp chính xác định dạng HH:MM:SS,mmm --> HH:MM:SS,mmm.\n"
+        f"3. {format_rule}\n"
+        "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
+    )
+
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"file_data": {"file_uri": url}},
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {"temperature": 0.2},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as he:
+        detail = ""
+        try:
+            detail = he.read().decode("utf-8")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"Gemini API lỗi HTTP {he.code}: {detail}") from he
+
+    cands = data.get("candidates") or []
+    parts = (cands[0].get("content", {}).get("parts") or []) if cands else []
+    raw_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    srt_text = _strip_code_fences(raw_text)
+    cue_count = len(re.findall(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}", srt_text))
+    if cue_count == 0:
+        raise RuntimeError("Gemini không trả về định dạng SRT hợp lệ.")
+    title = _fetch_youtube_title_oembed(url)
+    return srt_text.strip() + "\n", title, cue_count
+
+
+def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingual, add_pinyin=False, is_local_file=False, engine=None):
     global LAST_AI_USED
     job = JOBS[job_id]
+    chosen_engine = (engine or CONFIG.get("engine") or "auto").lower()
+    api_key = (CONFIG.get("gemini_api_key") or "").strip()
+    gemini_model = (CONFIG.get("gemini_model") or "gemini-2.5-flash").strip()
+    use_gemini = (not is_local_file) and _is_youtube_url(source_input) and bool(api_key) and chosen_engine in ("auto", "gemini")
+
     cache_key = hashlib.md5(
-        f"{source_input}|{model_name}|{source_lang}|{target_lang}|{bilingual}|{add_pinyin}".encode("utf-8")
+        f"{chosen_engine if use_gemini else 'whisper'}|{source_input}|{gemini_model if use_gemini else model_name}|{source_lang}|{target_lang}|{bilingual}|{add_pinyin}".encode("utf-8")
     ).hexdigest()
     cache_path = os.path.join(CACHE_DIR, f"{cache_key}.srt")
     meta_path = os.path.join(CACHE_DIR, f"{cache_key}.json")
@@ -424,6 +534,45 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
     audio_path = None
     cleanup_audio = False
     try:
+        if use_gemini:
+            msg = f"Đang tạo SRT bằng Gemini AI ({gemini_model})..."
+            job.update({"state": "transcribing", "progress": 30, "message": msg})
+            progress_ui(0.30, msg)
+            log_ui(f"[Gemini AI] Gửi thẳng link YouTube tới {gemini_model} (không cần yt-dlp)...")
+            try:
+                srt_text, title, cue_count = gemini_generate_srt_from_youtube(
+                    source_input, api_key, gemini_model, source_lang, target_lang, bilingual, add_pinyin
+                )
+                file_name = f"{title}_gemini_{target_lang}.srt"
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    f.write(srt_text)
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "file_name": file_name,
+                        "cue_count": cue_count,
+                        "source": source_input,
+                        "engine": gemini_model,
+                        "created_at": time.strftime("%Y-%m-%d %H:%M"),
+                    }, f, ensure_ascii=False)
+                done_msg = f"Hoàn tất (Gemini AI)! {file_name} ({cue_count} câu)"
+                log_ui(f"[OK] {done_msg}")
+                progress_ui(1.0, done_msg)
+                UI_QUEUE.put(("refresh_history", None))
+                job.update({
+                    "state": "done",
+                    "progress": 100,
+                    "message": done_msg,
+                    "srt": srt_text,
+                    "file_name": file_name,
+                    "cue_count": cue_count,
+                })
+                return
+            except Exception as g_exc:
+                log_ui(f"[Gemini AI] Lỗi: {g_exc}")
+                if chosen_engine == "gemini":
+                    raise
+                log_ui("[Auto] Tự động chuyển về Faster-Whisper offline...")
+
         if is_local_file:
             audio_path = source_input
             title = sanitize_filename(os.path.splitext(os.path.basename(source_input))[0])
@@ -617,6 +766,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     bool(data.get("bilingual", CONFIG["bilingual"])),
                     bool(data.get("add_pinyin", CONFIG["add_pinyin"])),
                     False,
+                    data.get("engine", CONFIG.get("engine", "auto")),
                 ),
                 daemon=True,
             ).start()
@@ -833,6 +983,47 @@ class SubStudioApp(ctk.CTk):
         page = ctk.CTkFrame(self.main_area, fg_color="transparent")
         ctk.CTkLabel(page, text="Cài đặt hệ thống", font=ctk.CTkFont(size=20, weight="bold"), text_color=TEXT_PRIMARY).pack(anchor="w", pady=(0, 12))
 
+        # Gemini AI Card
+        ai_card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
+        ai_card.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(ai_card, text="Gemini AI Auto (Tạo SRT siêu nhanh, không cần yt-dlp)", font=ctk.CTkFont(size=13, weight="bold"), text_color=ACCENT).pack(anchor="w", padx=18, pady=(14, 4))
+        ctk.CTkLabel(ai_card, text="Dán API Key miễn phí từ Google AI Studio. Để trống nếu chỉ muốn chạy Whisper offline.", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(anchor="w", padx=18, pady=(0, 10))
+
+        key_row = ctk.CTkFrame(ai_card, fg_color="transparent")
+        key_row.pack(fill="x", padx=18, pady=(0, 10))
+        self.gemini_key_entry = ctk.CTkEntry(
+            key_row,
+            placeholder_text="AIzaSy...",
+            show="•",
+            height=36,
+            corner_radius=8,
+            fg_color="#11141c",
+            border_color=BORDER,
+        )
+        if CONFIG.get("gemini_api_key"):
+            self.gemini_key_entry.insert(0, CONFIG["gemini_api_key"])
+        self.gemini_key_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self._key_hidden = True
+        def _toggle_key():
+            self._key_hidden = not self._key_hidden
+            self.gemini_key_entry.configure(show="•" if self._key_hidden else "")
+            toggle_btn.configure(text="Hiện" if self._key_hidden else "Ẩn")
+
+        toggle_btn = ctk.CTkButton(key_row, text="Hiện", width=62, height=36, corner_radius=8, fg_color="#262b38", hover_color="#333a4b", command=_toggle_key)
+        toggle_btn.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(key_row, text="Lấy key miễn phí", width=118, height=36, corner_radius=8, fg_color="#262b38", hover_color="#333a4b", command=lambda: webbrowser.open("https://aistudio.google.com/apikey")).pack(side="left")
+
+        gm_row = ctk.CTkFrame(ai_card, fg_color="transparent")
+        gm_row.pack(fill="x", padx=18, pady=(0, 14))
+        self.engine_var = ctk.StringVar(value=CONFIG.get("engine", "auto"))
+        self.gemini_model_var = ctk.StringVar(value=CONFIG.get("gemini_model", "gemini-2.5-flash"))
+        ctk.CTkLabel(gm_row, text="Engine:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(gm_row, variable=self.engine_var, values=["auto", "gemini", "whisper"], width=110, height=32, fg_color="#11141c", button_color="#262b38", command=lambda _v: self._save_ui_prefs()).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(gm_row, text="Model:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(gm_row, variable=self.gemini_model_var, values=["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"], width=170, height=32, fg_color="#11141c", button_color="#262b38", command=lambda _v: self._save_ui_prefs()).pack(side="left", padx=(0, 14))
+        ctk.CTkButton(gm_row, text="Lưu API Key", width=110, height=32, corner_radius=8, fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#0f1117", font=ctk.CTkFont(weight="bold"), command=self._save_gemini_key).pack(side="right")
+
         card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
         card.pack(fill="x", pady=(0, 12))
 
@@ -924,8 +1115,19 @@ class SubStudioApp(ctk.CTk):
         except Exception as exc:
             messagebox.showerror("Lỗi", str(exc))
 
+    def _save_gemini_key(self):
+        CONFIG["gemini_api_key"] = self.gemini_key_entry.get().strip()
+        CONFIG["engine"] = self.engine_var.get()
+        CONFIG["gemini_model"] = self.gemini_model_var.get()
+        save_config(CONFIG)
+        status = "đã lưu API Key" if CONFIG["gemini_api_key"] else "đã xóa API Key (chỉ chạy Whisper)"
+        log_ui(f"[Gemini AI] {status} | Engine: {CONFIG['engine']} | Model: {CONFIG['gemini_model']}")
+        messagebox.showinfo("Gemini AI", f"Đã lưu cài đặt Gemini AI ({status}).")
+
     def _save_ui_prefs(self):
         CONFIG.update({
+            "engine": self.engine_var.get() if hasattr(self, "engine_var") else CONFIG.get("engine", "auto"),
+            "gemini_model": self.gemini_model_var.get() if hasattr(self, "gemini_model_var") else CONFIG.get("gemini_model", "gemini-2.5-flash"),
             "model": self.model_var.get(),
             "source_lang": self.src_var.get(),
             "target_lang": self.dst_var.get(),

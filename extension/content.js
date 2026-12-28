@@ -462,6 +462,8 @@
       .trim();
   }
 
+  const liveLocalCache = new Map();
+
   function handleLiveCaptionChange() {
     if (state.mode !== "auto" || !state.enabled) return;
     const raw = readYouTubeCaptionText();
@@ -473,22 +475,39 @@
     if (raw === lastLiveRaw) return;
     lastLiveRaw = raw;
 
+    const target = state.targetLang || "vi";
+    const key = `${target}|${raw}`;
+    if (liveLocalCache.has(key)) {
+      liveTranslated = liveLocalCache.get(key);
+      return;
+    }
+
     clearTimeout(liveDebounceTimer);
     liveDebounceTimer = setTimeout(() => {
+      const snapshotRaw = raw;
       const reqId = ++pendingReqId;
       chrome.runtime.sendMessage(
         {
           type: "TRANSLATE",
-          text: raw,
-          targetLang: state.targetLang || "vi",
+          text: snapshotRaw,
+          targetLang: target,
           sourceLang: "auto",
         },
         (res) => {
-          if (reqId !== pendingReqId || chrome.runtime.lastError) return;
-          if (res?.ok && res.translated) liveTranslated = res.translated;
+          if (chrome.runtime.lastError) return;
+          if (res?.ok && res.translated) {
+            if (liveLocalCache.size > 400) {
+              liveLocalCache.delete(liveLocalCache.keys().next().value);
+            }
+            liveLocalCache.set(key, res.translated);
+            if (snapshotRaw === lastLiveRaw || reqId === pendingReqId) {
+              liveTranslated = res.translated;
+              lastRenderKey = "";
+            }
+          }
         }
       );
-    }, 80);
+    }, 100);
   }
 
   function startCaptionObserver() {
@@ -509,7 +528,7 @@
       if (state.mode === "auto") {
         const raw = readYouTubeCaptionText();
         if (raw !== lastLiveRaw) handleLiveCaptionChange();
-        if (raw) renderLines(el, liveTranslated ? [raw, liveTranslated] : [raw]);
+        if (raw) renderLines(el, liveTranslated ? [raw, liveTranslated] : [raw, "Đang dịch..."]);
         else renderLines(el, null);
       } else if (cues.length > 0) {
         const t = video.currentTime - state.offsetSec;

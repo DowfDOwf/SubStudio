@@ -1,6 +1,36 @@
-// Handles live CC translation (CORS-free)
+// Handles live CC translation (CORS-free) with automatic multi-endpoint fallback
 const translateCache = new Map();
-const MAX_CACHE = 800;
+const MAX_CACHE = 1000;
+
+async function tryGoogleGtx(text, targetLang, sourceLang, client) {
+  const url =
+    `https://translate.googleapis.com/translate_a/single?client=${client}` +
+    `&sl=${encodeURIComponent(sourceLang)}` +
+    `&tl=${encodeURIComponent(targetLang)}` +
+    `&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Google(${client}) HTTP ${res.status}`);
+  const data = await res.json();
+  if (Array.isArray(data?.[0])) {
+    return data[0].map((item) => item?.[0] || "").join("").trim();
+  }
+  throw new Error(`Google(${client}) empty response`);
+}
+
+async function tryMyMemory(text, targetLang, sourceLang) {
+  const sl = sourceLang === "auto" ? "autodetect" : sourceLang;
+  const url =
+    `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}` +
+    `&langpair=${encodeURIComponent(`${sl}|${targetLang}`)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`MyMemory HTTP ${res.status}`);
+  const data = await res.json();
+  const translated = (data?.responseData?.translatedText || "").trim();
+  if (!translated || translated.toUpperCase().includes("MYMEMORY WARNING")) {
+    throw new Error("MyMemory unavailable");
+  }
+  return translated;
+}
 
 async function translateText(text, targetLang = "vi", sourceLang = "auto") {
   const clean = (text || "").trim();
@@ -8,25 +38,32 @@ async function translateText(text, targetLang = "vi", sourceLang = "auto") {
   const cacheKey = `${sourceLang}->${targetLang}|${clean}`;
   if (translateCache.has(cacheKey)) return translateCache.get(cacheKey);
 
-  const url =
-    `https://translate.googleapis.com/translate_a/single?client=gtx` +
-    `&sl=${encodeURIComponent(sourceLang)}` +
-    `&tl=${encodeURIComponent(targetLang)}` +
-    `&dt=t&q=${encodeURIComponent(clean)}`;
+  let translated = "";
+  let lastErr = null;
+  const strategies = [
+    () => tryGoogleGtx(clean, targetLang, sourceLang, "gtx"),
+    () => tryGoogleGtx(clean, targetLang, sourceLang, "dict-chrome-ex"),
+    () => tryMyMemory(clean, targetLang, sourceLang),
+  ];
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = await res.json();
-  const translated = Array.isArray(data?.[0])
-    ? data[0].map((item) => item?.[0] || "").join("").trim()
-    : "";
-
-  if (translated) {
-    if (translateCache.size >= MAX_CACHE) {
-      translateCache.delete(translateCache.keys().next().value);
+  for (const fn of strategies) {
+    try {
+      const out = await fn();
+      if (out) {
+        translated = out;
+        break;
+      }
+    } catch (err) {
+      lastErr = err;
     }
-    translateCache.set(cacheKey, translated);
   }
+
+  if (!translated) throw lastErr || new Error("All translators failed");
+
+  if (translateCache.size >= MAX_CACHE) {
+    translateCache.delete(translateCache.keys().next().value);
+  }
+  translateCache.set(cacheKey, translated);
   return translated;
 }
 

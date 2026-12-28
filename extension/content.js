@@ -237,10 +237,34 @@
     return videos[0];
   }
 
+  function getSiteKey() {
+    const h = window.location.hostname.toLowerCase();
+    if (h.includes("youtube.com") || h.includes("youtu.be")) return "youtube";
+    if (h.includes("bilibili.com")) return "bilibili";
+    if (h.includes("iqiyi.com") || h.includes("iq.com")) return "iqiyi";
+    if (h.includes("v.qq.com") || h.includes("wetv.vip")) return "tencent";
+    if (h.includes("youku.com")) return "youku";
+    if (h.includes("mgtv.com")) return "mgtv";
+    if (h.includes("netflix.com")) return "netflix";
+    return "generic";
+  }
+
   function getMountContainer(video) {
     if (document.fullscreenElement) return document.fullscreenElement;
-    const ytPlayer = document.getElementById("movie_player");
-    if (ytPlayer) return ytPlayer;
+    const site = getSiteKey();
+    const playerSelectors = {
+      youtube: "#movie_player",
+      bilibili: ".bpx-player-video-area, .bilibili-player-video-wrap",
+      iqiyi: ".iqp-player, #flashbox",
+      tencent: ".txp_player_video_wrap, #tenvideo_player, .container_inner",
+      youku: ".youku-film-player, #ykPlayer",
+      mgtv: ".mgtv-video-player, #mgtv-player-wrap",
+      netflix: ".watch-video--player-view, .VideoContainer",
+    };
+    if (playerSelectors[site]) {
+      const match = document.querySelector(playerSelectors[site]);
+      if (match) return match;
+    }
     return video?.parentElement || document.body;
   }
 
@@ -287,7 +311,13 @@
         styleEl = document.createElement("style");
         styleEl.id = HIDE_STYLE_ID;
         styleEl.textContent = `
-          .ytp-caption-window-container {
+          .ytp-caption-window-container,
+          .bpx-player-subtitle-panel-wrap,
+          .bilibili-player-video-subtitle,
+          .iqp-subtitle,
+          .txp_subtitle_container,
+          .txp_subtitle_text,
+          .player-timedtext-text-container {
             opacity: 0 !important;
             pointer-events: none !important;
           }
@@ -465,16 +495,80 @@
     showToast(`${delta < 0 ? "⏮" : "⏭"} Câu ${idx + 1}/${cues.length}`);
   }
 
+  const SITE_CAPTION_SELECTORS = {
+    youtube: [".ytp-caption-window-container .ytp-caption-segment"],
+    bilibili: [
+      ".bpx-player-subtitle-panel-text",
+      ".bpx-player-subtitle-panel-wrap .bpx-player-subtitle-panel-major-group span",
+      ".bilibili-player-video-subtitle .subtitle-item-text",
+    ],
+    iqiyi: [
+      ".iqp-subtitle",
+      "[class*='iqp-subtitle'] span",
+      "[class*='subtitle-item']",
+    ],
+    tencent: [
+      ".txp_subtitle_text",
+      ".txp_subtitle_container span",
+      "[class*='txp_subtitle']",
+    ],
+    youku: [
+      "[class*='youku-subtitle']",
+      ".yk-subtitle",
+      "[class*='subtitle-text']",
+    ],
+    mgtv: [
+      "[class*='mgtv-subtitle']",
+      "[class*='subtitle-wrap'] span",
+    ],
+    netflix: [
+      ".player-timedtext-text-container span",
+      ".player-timedtext-text-container",
+    ],
+    generic: [
+      ".vjs-text-track-display",
+      ".jw-text-track-cue",
+      ".plyr__caption",
+      "[class*='subtitle-text']",
+      "[class*='caption-text']",
+    ],
+  };
+
+  function readActiveCaptionText() {
+    const site = getSiteKey();
+    const selectors = SITE_CAPTION_SELECTORS[site] || SITE_CAPTION_SELECTORS.generic;
+
+    for (const sel of selectors) {
+      const els = document.querySelectorAll(sel);
+      if (els && els.length > 0) {
+        const text = Array.from(els)
+          .map((e) => (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        if (text && text.length <= 240) return text;
+      }
+    }
+
+    // Fallback: HTML5 native video.textTracks (activeCues)
+    const video = getActiveVideo();
+    if (video && video.textTracks && video.textTracks.length > 0) {
+      for (const track of Array.from(video.textTracks)) {
+        if (track.activeCues && track.activeCues.length > 0) {
+          const text = Array.from(track.activeCues)
+            .map((c) => (c.text || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim())
+            .filter(Boolean)
+            .join(" ")
+            .trim();
+          if (text) return text;
+        }
+      }
+    }
+    return "";
+  }
+
   function readYouTubeCaptionText() {
-    const container = document.querySelector(".ytp-caption-window-container");
-    if (!container) return "";
-    const segments = container.querySelectorAll(".ytp-caption-segment");
-    if (!segments || segments.length === 0) return "";
-    return Array.from(segments)
-      .map((s) => s.textContent.replace(/\s+/g, " ").trim())
-      .filter(Boolean)
-      .join(" ")
-      .trim();
+    return readActiveCaptionText();
   }
 
   const liveLocalCache = new Map();
@@ -530,7 +624,7 @@
   function startCaptionObserver() {
     if (captionObserver) captionObserver.disconnect();
     captionObserver = new MutationObserver(() => handleLiveCaptionChange());
-    const target = document.getElementById("movie_player") || document.body;
+    const target = getMountContainer(getActiveVideo()) || document.body;
     captionObserver.observe(target, {
       childList: true,
       subtree: true,

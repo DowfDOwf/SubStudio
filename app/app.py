@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.3.8"
+APP_VERSION = "1.4.1"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -87,7 +87,7 @@ logging.basicConfig(
 DEFAULT_CONFIG = {
     "engine": "auto",  # auto | gemini | whisper
     "gemini_api_key": "",
-    "gemini_model": "gemini-2.5-flash",
+    "gemini_model": "gemini-3.5-flash-lite",
     "model": "small",
     "source_lang": "auto",
     "target_lang": "vi",
@@ -465,7 +465,6 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
         "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
     )
 
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
     payload = {
         "contents": [
             {
@@ -478,22 +477,41 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
         "generationConfig": {"temperature": 0.2},
     }
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=240) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as he:
-        detail = ""
+
+    # Auto fallback across active free-tier Gemini models if selected model returns 404
+    candidates = []
+    for m in [gemini_model, "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite"]:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    data = None
+    last_err = None
+    for idx, model_id in enumerate(candidates):
+        if idx > 0:
+            log_ui(f"[Gemini AI] Model trước không khả dụng, tự thử '{model_id}'...")
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         try:
-            detail = he.read().decode("utf-8")[:300]
-        except Exception:
-            pass
-        raise RuntimeError(f"Gemini API lỗi HTTP {he.code}: {detail}") from he
+            with urllib.request.urlopen(req, timeout=240) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as he:
+            detail = ""
+            try:
+                detail = he.read().decode("utf-8")[:300]
+            except Exception:
+                pass
+            last_err = RuntimeError(f"Gemini API lỗi HTTP {he.code}: {detail}")
+            if he.code not in (404, 429, 500, 503):
+                raise last_err from he
+
+    if data is None:
+        raise last_err or RuntimeError("Không gọi được Gemini API.")
 
     cands = data.get("candidates") or []
     parts = (cands[0].get("content", {}).get("parts") or []) if cands else []
@@ -511,7 +529,7 @@ def run_job(job_id, source_input, model_name, source_lang, target_lang, bilingua
     job = JOBS[job_id]
     chosen_engine = (engine or CONFIG.get("engine") or "auto").lower()
     api_key = (CONFIG.get("gemini_api_key") or "").strip()
-    gemini_model = (CONFIG.get("gemini_model") or "gemini-2.5-flash").strip()
+    gemini_model = (CONFIG.get("gemini_model") or "gemini-3.5-flash-lite").strip()
     use_gemini = (not is_local_file) and _is_youtube_url(source_input) and bool(api_key) and chosen_engine in ("auto", "gemini")
 
     cache_key = hashlib.md5(
@@ -1038,11 +1056,11 @@ class SubStudioApp(ctk.CTk):
         gm_row = ctk.CTkFrame(ai_card, fg_color="transparent")
         gm_row.pack(fill="x", padx=18, pady=(0, 14))
         self.engine_var = ctk.StringVar(value=CONFIG.get("engine", "auto"))
-        self.gemini_model_var = ctk.StringVar(value=CONFIG.get("gemini_model", "gemini-2.5-flash"))
+        self.gemini_model_var = ctk.StringVar(value=CONFIG.get("gemini_model", "gemini-3.5-flash-lite"))
         ctk.CTkLabel(gm_row, text="Engine:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
         ctk.CTkOptionMenu(gm_row, variable=self.engine_var, values=["auto", "gemini", "whisper"], width=110, height=32, fg_color="#11141c", button_color="#262b38", command=lambda _v: self._save_ui_prefs()).pack(side="left", padx=(0, 14))
         ctk.CTkLabel(gm_row, text="Model:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(gm_row, variable=self.gemini_model_var, values=["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"], width=170, height=32, fg_color="#11141c", button_color="#262b38", command=lambda _v: self._save_ui_prefs()).pack(side="left", padx=(0, 14))
+        ctk.CTkOptionMenu(gm_row, variable=self.gemini_model_var, values=["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite"], width=170, height=32, fg_color="#11141c", button_color="#262b38", command=lambda _v: self._save_ui_prefs()).pack(side="left", padx=(0, 14))
         ctk.CTkButton(gm_row, text="Lưu API Key", width=110, height=32, corner_radius=8, fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#0f1117", font=ctk.CTkFont(weight="bold"), command=self._save_gemini_key).pack(side="right")
 
         card = ctk.CTkFrame(page, fg_color=BG_CARD, corner_radius=14, border_width=1, border_color=BORDER)
@@ -1148,7 +1166,7 @@ class SubStudioApp(ctk.CTk):
     def _save_ui_prefs(self):
         CONFIG.update({
             "engine": self.engine_var.get() if hasattr(self, "engine_var") else CONFIG.get("engine", "auto"),
-            "gemini_model": self.gemini_model_var.get() if hasattr(self, "gemini_model_var") else CONFIG.get("gemini_model", "gemini-2.5-flash"),
+            "gemini_model": self.gemini_model_var.get() if hasattr(self, "gemini_model_var") else CONFIG.get("gemini_model", "gemini-3.5-flash-lite"),
             "model": self.model_var.get(),
             "source_lang": self.src_var.get(),
             "target_lang": self.dst_var.get(),

@@ -254,6 +254,15 @@ function pollJob(jobId) {
   pollTimer = setInterval(async () => {
     try {
       const res = await fetch(`${SERVER_URL}/status/${jobId}`);
+      if (res.status === 404) {
+        // Stale jobId from a previous app session -> clear lock immediately
+        clearInterval(pollTimer);
+        pollTimer = null;
+        chrome.storage.local.remove(["activeJobId"]);
+        generateBtn.disabled = !serverOnline;
+        setProgress(null, "Sẵn sàng.");
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json();
       setProgress(data.progress ?? 0, data.message || "Đang xử lý...");
@@ -422,8 +431,20 @@ async function init() {
   await checkServer();
   chrome.storage.local.get(["activeJobId"], (saved) => {
     if (saved.activeJobId && serverOnline) {
-      generateBtn.disabled = true;
-      pollJob(saved.activeJobId);
+      fetch(`${SERVER_URL}/status/${saved.activeJobId}`)
+        .then((r) => {
+          if (r.ok) {
+            generateBtn.disabled = true;
+            pollJob(saved.activeJobId);
+          } else {
+            chrome.storage.local.remove(["activeJobId"]);
+            generateBtn.disabled = !serverOnline;
+          }
+        })
+        .catch(() => {
+          chrome.storage.local.remove(["activeJobId"]);
+          generateBtn.disabled = !serverOnline;
+        });
     }
   });
 }

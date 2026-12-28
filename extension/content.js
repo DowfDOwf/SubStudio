@@ -563,7 +563,7 @@
     const site = getSiteKey();
     const selectors = SITE_CAPTION_SELECTORS[site] || SITE_CAPTION_SELECTORS.generic;
 
-    const MENU_NOISE_RE = /(Lồng tiếng|Thuyết Minh|Dịch tự động|Bahasa Melayu|Bahasa Indonesia|Português|Español|简体中文|繁體中文|ภาษาไทย|한국어|Tiếng Anh|Tiếng Việt|Phụ đề\s)/i;
+    const MENU_NOISE_RE = /(Lồng tiếng|Thuyết Minh|Dịch tự động|Bahasa Melayu|Bahasa Indonesia|Português|Español|简体中文|繁體中文|ภาษาไทย|한국어|Tiếng Anh|Tiếng Việt|Phụ đề\s|Cài đặt|\d{1,2}:\d{2}\s*\/\s*\d{1,2}:\d{2}|\b\d+(?:\.\d+)?X\b|\b(?:360|480|720|1080|2160)P\b)/i;
     const BAD_ANCESTOR_SEL = `#${OVERLAY_ID}, button, [role='button'], ul, li, select, option, nav, header, [class*='menu' i], [class*='setting' i], [class*='popup' i], [class*='dropdown' i], [class*='dialog' i], [class*='picker' i], [class*='panel-list' i], [class*='control' i], [class*='toolbar' i]`;
 
     function isLikelySubtitleEl(e) {
@@ -605,7 +605,7 @@
           if (el.children.length > 2) continue;
           if (!isLikelySubtitleEl(el)) continue;
           const r = el.getBoundingClientRect();
-          if (r.width < 20 || r.height < 10 || r.bottom > vr.bottom + 8 || r.top < vr.top + vr.height * 0.62) continue;
+          if (r.width < 20 || r.height < 10 || r.bottom > vr.bottom - 48 || r.top < vr.top + vr.height * 0.58) continue;
           const centerX = (r.left + r.right) / 2;
           if (centerX < vr.left + vr.width * 0.15 || centerX > vr.right - vr.width * 0.15) continue;
           const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();

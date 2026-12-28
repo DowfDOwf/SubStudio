@@ -1,6 +1,7 @@
 // Handles live CC translation (CORS-free) with parallel Google race + fast timeout
 const translateCache = new Map();
-const MAX_CACHE = 1500;
+const inFlight = new Map();
+const MAX_CACHE = 2000;
 
 async function fetchWithTimeout(url, timeoutMs = 2000) {
   const controller = new AbortController();
@@ -18,7 +19,7 @@ async function tryGoogleClient(text, targetLang, sourceLang, client) {
     `&sl=${encodeURIComponent(sourceLang)}` +
     `&tl=${encodeURIComponent(targetLang)}` +
     `&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await fetchWithTimeout(url, 2000);
+  const res = await fetchWithTimeout(url, 1200);
   if (!res.ok) throw new Error(`Google(${client}) HTTP ${res.status}`);
   const data = await res.json();
   if (Array.isArray(data?.[0])) {
@@ -49,22 +50,29 @@ async function translateText(text, targetLang = "vi", sourceLang = "auto") {
   const cacheKey = `${sourceLang}->${targetLang}|${clean}`;
   if (translateCache.has(cacheKey)) return translateCache.get(cacheKey);
 
-  let translated = "";
-  try {
-    // Race two Google endpoints in parallel so whichever responds first wins immediately
-    translated = await Promise.any([
-      tryGoogleClient(clean, targetLang, sourceLang, "gtx"),
-      tryGoogleClient(clean, targetLang, sourceLang, "dict-chrome-ex"),
-    ]);
-  } catch (_err) {
-    translated = await tryMyMemory(clean, targetLang, sourceLang);
-  }
+  if (inFlight.has(cacheKey)) return inFlight.get(cacheKey);
 
-  if (translateCache.size >= MAX_CACHE) {
-    translateCache.delete(translateCache.keys().next().value);
-  }
-  translateCache.set(cacheKey, translated);
-  return translated;
+  const task = (async () => {
+    let translated = "";
+    try {
+      translated = await Promise.any([
+        tryGoogleClient(clean, targetLang, sourceLang, "gtx"),
+        tryGoogleClient(clean, targetLang, sourceLang, "dict-chrome-ex"),
+      ]);
+    } catch (_err) {
+      translated = await tryMyMemory(clean, targetLang, sourceLang);
+    }
+    if (translateCache.size >= MAX_CACHE) {
+      translateCache.delete(translateCache.keys().next().value);
+    }
+    translateCache.set(cacheKey, translated);
+    return translated;
+  })().finally(() => {
+    inFlight.delete(cacheKey);
+  });
+
+  inFlight.set(cacheKey, task);
+  return task;
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

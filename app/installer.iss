@@ -1,6 +1,6 @@
 ; Inno Setup script for SubStudio Windows Installer
 #define MyAppName "SubStudio"
-#define MyAppVersion "1.3.3"
+#define MyAppVersion "1.3.7"
 #define MyAppPublisher "SubStudio"
 #define MyAppExeName "SubStudio.exe"
 

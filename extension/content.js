@@ -240,25 +240,34 @@
   function getSiteKey() {
     const h = window.location.hostname.toLowerCase();
     if (h.includes("youtube.com") || h.includes("youtu.be")) return "youtube";
-    if (h.includes("bilibili.com")) return "bilibili";
+    if (h.includes("bilibili.com") || h.includes("bilibili.tv")) return "bilibili";
     if (h.includes("iqiyi.com") || h.includes("iq.com")) return "iqiyi";
-    if (h.includes("v.qq.com") || h.includes("wetv.vip")) return "tencent";
-    if (h.includes("youku.com")) return "youku";
+    if (h.includes("v.qq.com") || h.includes("wetv.vip") || h.includes("wetv.tv")) return "tencent";
+    if (h.includes("youku.com") || h.includes("youku.tv")) return "youku";
     if (h.includes("mgtv.com")) return "mgtv";
+    if (h.includes("viki.com")) return "viki";
     if (h.includes("netflix.com")) return "netflix";
     return "generic";
   }
 
   function getMountContainer(video) {
-    if (document.fullscreenElement) return document.fullscreenElement;
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl) {
+      // Never append inside a raw <video> tag (browsers ignore children inside <video>)
+      if (fsEl.tagName && fsEl.tagName.toLowerCase() === "video") {
+        return fsEl.parentElement || document.body;
+      }
+      return fsEl;
+    }
     const site = getSiteKey();
     const playerSelectors = {
       youtube: "#movie_player",
       bilibili: ".bpx-player-video-area, .bilibili-player-video-wrap",
       iqiyi: ".iqp-player, #flashbox",
       tencent: ".txp_player_video_wrap, #tenvideo_player, .container_inner",
-      youku: ".youku-film-player, #ykPlayer",
+      youku: ".youku-film-player, #ykPlayer, #player, .yk-player, [class*='player-container'], [class*='youku-player']",
       mgtv: ".mgtv-video-player, #mgtv-player-wrap",
+      viki: ".vjs-viki-container, .video-js, #viki-player",
       netflix: ".watch-video--player-view, .VideoContainer",
     };
     if (playerSelectors[site]) {
@@ -289,13 +298,21 @@
         "text-shadow: 0 2px 5px rgba(0,0,0,0.92)",
       ].join(";");
     }
-    if (mount !== document.body) {
+    const fsActive = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    if (fsActive && mount !== document.body) {
+      if (getComputedStyle(mount).position === "static") mount.style.position = "relative";
+      el.style.position = "fixed";
+    } else if (mount !== document.body) {
       if (getComputedStyle(mount).position === "static") mount.style.position = "relative";
       el.style.position = "absolute";
     } else {
       el.style.position = "fixed";
     }
-    if (el.parentElement !== mount) mount.appendChild(el);
+    el.style.zIndex = "2147483647";
+    if (el.parentElement !== mount) {
+      mount.appendChild(el);
+      lastRenderKey = "";
+    }
     el.style.bottom = `${state.bottomPct}%`;
     return el;
   }
@@ -501,6 +518,8 @@
       ".bpx-player-subtitle-panel-text",
       ".bpx-player-subtitle-panel-wrap .bpx-player-subtitle-panel-major-group span",
       ".bilibili-player-video-subtitle .subtitle-item-text",
+      "[class*='subtitle-text' i]",
+      "[class*='subtitle' i] span",
     ],
     iqiyi: [
       ".iqp-subtitle",
@@ -514,13 +533,18 @@
     ],
     youku: [
       "[class*='youku-subtitle']",
+      "[class*='ykplayer-subtitle']",
+      "[class*='h5player-subtitle']",
       ".yk-subtitle",
-      "[class*='subtitle-text']",
+      "[class*='subtitle' i]",
+      "[class*='caption' i]",
+      "[class*='cc-text' i]",
     ],
     mgtv: [
       "[class*='mgtv-subtitle']",
       "[class*='subtitle-wrap'] span",
     ],
+    viki: [".vjs-text-track-display span", ".vjs-text-track-cue", "[class*='subtitle' i]"],
     netflix: [
       ".player-timedtext-text-container span",
       ".player-timedtext-text-container",
@@ -541,12 +565,50 @@
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
       if (els && els.length > 0) {
-        const text = Array.from(els)
+        const filtered = Array.from(els).filter((e) => {
+          if (e.closest(`#${OVERLAY_ID}`)) return false;
+          if (e.closest("button, [role='button'], [class*='menu'], [class*='setting'], [class*='panel-list']")) return false;
+          const r = e.getBoundingClientRect();
+          return r.width > 10 && r.height > 8;
+        });
+        const text = filtered
           .map((e) => (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim())
-          .filter(Boolean)
+          .filter((t) => t && !/^(CC|HD|4K|720P|1080P|VIP|\d+:\d+)$/i.test(t))
           .join(" ")
           .trim();
         if (text && text.length <= 240) return text;
+      }
+    }
+
+    // Smart fallback for sites with randomized CSS hashes (e.g., youku.tv)
+    const videoForBox = getActiveVideo();
+    if (videoForBox && (site === "youku" || site === "bilibili" || site === "iqiyi" || site === "tencent" || site === "mgtv" || site === "viki" || site === "generic")) {
+      const vr = videoForBox.getBoundingClientRect();
+      if (vr.width > 200 && vr.height > 150) {
+        const root = getMountContainer(videoForBox) || document.body;
+        const nodes = root.querySelectorAll("div, span, p");
+        const hits = [];
+        for (const el of nodes) {
+          if (el.children.length > 2) continue;
+          if (el.closest(`#${OVERLAY_ID}, button, [role='button'], nav, header, [class*='control'], [class*='toolbar'], [class*='menu']`)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 20 || r.height < 10 || r.bottom > vr.bottom + 8 || r.top < vr.top + vr.height * 0.62) continue;
+          const centerX = (r.left + r.right) / 2;
+          if (centerX < vr.left + vr.width * 0.15 || centerX > vr.right - vr.width * 0.15) continue;
+          const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (!txt || txt.length < 2 || txt.length > 160) continue;
+          if (/^(\d{1,2}:\d{2}|\d+(\.\d+)?X|720P|1080P|4K|HD|CC|VIP|Cài đặt)$/i.test(txt)) continue;
+          if (el.children.length === 0 || txt.length <= 60) hits.push({ el, txt, top: r.top });
+        }
+        if (hits.length > 0) {
+          hits.sort((a, b) => a.top - b.top);
+          const dedup = [];
+          for (const h of hits) {
+            if (!dedup.some((d) => d.includes(h.txt) || h.txt.includes(d))) dedup.push(h.txt);
+          }
+          const combined = dedup.join(" ").trim();
+          if (combined && combined.length <= 180) return combined;
+        }
       }
     }
 
@@ -594,31 +656,29 @@
     }
 
     clearTimeout(liveDebounceTimer);
-    liveDebounceTimer = setTimeout(() => {
-      const snapshotRaw = raw;
-      const reqId = ++pendingReqId;
-      chrome.runtime.sendMessage(
-        {
-          type: "TRANSLATE",
-          text: snapshotRaw,
-          targetLang: target,
-          sourceLang: "auto",
-        },
-        (res) => {
-          if (chrome.runtime.lastError) return;
-          if (res?.ok && res.translated) {
-            if (liveLocalCache.size > 400) {
-              liveLocalCache.delete(liveLocalCache.keys().next().value);
-            }
-            liveLocalCache.set(key, res.translated);
-            if (snapshotRaw === lastLiveRaw || reqId === pendingReqId) {
-              liveTranslated = res.translated;
-              lastRenderKey = "";
-            }
+    const snapshotRaw = normRaw;
+    const reqId = ++pendingReqId;
+    chrome.runtime.sendMessage(
+      {
+        type: "TRANSLATE",
+        text: snapshotRaw,
+        targetLang: target,
+        sourceLang: "auto",
+      },
+      (res) => {
+        if (chrome.runtime.lastError) return;
+        if (res?.ok && res.translated) {
+          if (liveLocalCache.size > 600) {
+            liveLocalCache.delete(liveLocalCache.keys().next().value);
+          }
+          liveLocalCache.set(key, res.translated);
+          if (snapshotRaw === lastLiveRaw.replace(/\s+/g, " ").trim() || reqId === pendingReqId) {
+            liveTranslated = res.translated;
+            lastRenderKey = "";
           }
         }
-      );
-    }, 25);
+      }
+    );
   }
 
   function startCaptionObserver() {
@@ -738,10 +798,22 @@
     }
   );
 
-  document.addEventListener("fullscreenchange", () => {
-    const video = getActiveVideo();
-    if (video && state.enabled) ensureOverlay(video);
-  });
+  function handleFullscreenChange() {
+    lastRenderKey = "";
+    const syncNow = () => {
+      const video = getActiveVideo();
+      if (video && state.enabled) {
+        ensureOverlay(video);
+        startCaptionObserver();
+        syncHideNativeCC();
+      }
+    };
+    syncNow();
+    setTimeout(syncNow, 150);
+    setTimeout(syncNow, 450);
+  }
+  document.addEventListener("fullscreenchange", handleFullscreenChange);
+  document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
 
   document.addEventListener("yt-navigate-finish", () => {
     lastLiveRaw = "";

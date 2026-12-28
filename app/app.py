@@ -34,7 +34,7 @@ except Exception:
     HAS_PINYIN = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -882,12 +882,23 @@ class SubStudioApp(ctk.CTk):
         self._exiting = False
         self.active_page = "home"
 
-        ico = get_resource_path(os.path.join("assets", "icon.ico"))
-        if sys.platform == "win32" and os.path.isfile(ico):
+        if sys.platform == "win32":
             try:
-                self.iconbitmap(ico)
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"{APP_NAME}.Desktop.App")
             except Exception:
                 pass
+
+        ico = get_resource_path(os.path.join("assets", "icon.ico"))
+        if sys.platform == "win32" and os.path.isfile(ico):
+            def _apply_win_icon():
+                try:
+                    self.iconbitmap(ico)
+                    self.wm_iconbitmap(ico)
+                except Exception:
+                    pass
+            _apply_win_icon()
+            self.after(200, _apply_win_icon)
 
         self.server = ThreadingHTTPServer((HOST, PORT), APIHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

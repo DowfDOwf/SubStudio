@@ -1,6 +1,6 @@
 ; Inno Setup script for SubStudio Windows Installer
 #define MyAppName "SubStudio"
-#define MyAppVersion "1.4.4"
+#define MyAppVersion "1.4.5"
 #define MyAppPublisher "SubStudio"
 #define MyAppExeName "SubStudio.exe"
 
@@ -15,6 +15,7 @@ AllowNoIcons=yes
 OutputDir=dist_installer
 OutputBaseFilename=SubStudio-Setup-{#MyAppVersion}
 SetupIconFile=assets\icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -31,9 +32,9 @@ Name: "startup"; Description: "Tự khởi động ngầm SubStudio cùng Window
 Source: "dist\SubStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\icon.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\icon.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Tasks: startup
 
 [Run]

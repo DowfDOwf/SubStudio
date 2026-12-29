@@ -80,7 +80,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.8"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -316,14 +316,24 @@ def _run_ocr_winocr(pil_img):
     lang_tag = _detect_winocr_zh_lang()
     if not HAS_WINOCR or not lang_tag:
         return None
-    # Keep strip crisp for WinRT OCR (no heavy downscale needed, WinRT is ultra-fast)
-    res = asyncio.run(_winocr.recognize_pil(pil_img, lang=lang_tag))
-    if not res:
-        return ""
-    raw = (getattr(res, "text", "") or "").strip()
-    # Remove spaces between CJK chars inserted by Windows OCR
-    raw = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", raw)
-    return raw.strip()
+    try:
+        img_rgba = pil_img.convert("RGBA")
+        async def _await_winocr():
+            return await _winocr.recognize_pil(img_rgba, lang=lang_tag)
+        res = asyncio.run(_await_winocr())
+        if not res:
+            return ""
+        if isinstance(res, dict):
+            raw = (res.get("text") or "").strip()
+        else:
+            raw = (getattr(res, "text", "") or "").strip()
+            if not raw and getattr(res, "lines", None):
+                raw = " ".join((getattr(l, "text", "") or "").strip() for l in res.lines).strip()
+        raw = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", raw)
+        return raw.strip()
+    except Exception as exc:
+        log_ui(f"[OCR:winocr] Lỗi ({exc}) -> chuyển RapidOCR dự phòng")
+        return None
 
 
 def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="winocr"):
@@ -414,7 +424,9 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
     if len(OCR_TR_CACHE) >= 500:
         OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
     OCR_TR_CACHE[cache_key] = (py, tr)
-    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": int((time.time() - t0) * 1000)}
+    ms_val = int((time.time() - t0) * 1000)
+    log_ui(f"[OCR:{used_mode}] {ms_val}ms | {text[:40]}")
+    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": ms_val}
 
 
 def unload_models():

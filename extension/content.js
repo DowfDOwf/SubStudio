@@ -41,7 +41,7 @@
   let ocrBusy = false;
   let ocrEditorEl = null;
   let ocrPrevLuma = null;
-  let ocrRegion = { x: 0.15, y: 0.78, w: 0.70, h: 0.14 }; // Default centered subtitle zone
+  let ocrRegion = { x: 0.12, y: 0.76, w: 0.76, h: 0.20 }; // Default centered subtitle zone
   const OCR_REGION_KEY = "substudioOcrRegions";
   let liveDebounceTimer = null;
   let pendingReqId = 0;
@@ -331,7 +331,7 @@
     const shouldHide =
       state.enabled &&
       state.hideNativeCC &&
-      (state.mode === "auto" || cues.length > 0);
+      (state.mode === "auto" || state.mode === "ocr" || cues.length > 0);
     if (shouldHide) {
       if (!styleEl) {
         styleEl = document.createElement("style");
@@ -879,7 +879,7 @@
         saveOcrRegion(draft);
         ocrPrevLuma = null;
       } else if (act === "reset") {
-        saveOcrRegion({ x: 0.15, y: 0.78, w: 0.70, h: 0.14 });
+        saveOcrRegion({ x: 0.12, y: 0.76, w: 0.76, h: 0.20 });
         ocrPrevLuma = null;
       }
       closeOcrEditor();
@@ -1084,12 +1084,28 @@
   }
 
   document.addEventListener("keydown", (e) => {
-    if (!state.enabled || !state.shortcutsEnabled || cues.length === 0) return;
+    if (!state.shortcutsEnabled) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = (e.target?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return;
 
     const k = e.key.toLowerCase();
+    if (k === "q") {
+      e.preventDefault();
+      state.mode = "ocr";
+      state.enabled = true;
+      pollOcrOnce(true);
+      return;
+    }
+    if (k === "h") {
+      e.preventDefault();
+      state.enabled = !state.enabled;
+      lastRenderKey = "";
+      persistState();
+      syncHideNativeCC();
+      return;
+    }
+    if (!state.enabled || cues.length === 0) return;
     if (k === "a") {
       e.preventDefault();
       stepCue(-1);

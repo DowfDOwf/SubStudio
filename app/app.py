@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gc
 import io
@@ -43,8 +44,43 @@ try:
 except Exception:
     HAS_OCR = False
 
+HAS_WINOCR = False
+WINOCR_ZH_LANG = ""
+try:
+    if sys.platform == "win32":
+        import winocr as _winocr
+        HAS_WINOCR = True
+except Exception:
+    HAS_WINOCR = False
+
+
+def _detect_winocr_zh_lang():
+    global WINOCR_ZH_LANG
+    if not HAS_WINOCR:
+        return ""
+    if WINOCR_ZH_LANG:
+        return WINOCR_ZH_LANG
+    try:
+        from winrt.windows.media.ocr import OcrEngine
+        langs = [l.language_tag for l in OcrEngine.available_recognizer_languages]
+        for pref in ("zh-Hans-CN", "zh-Hans", "zh-CN", "zh-Hant-TW", "zh-Hant", "zh-TW"):
+            for tag in langs:
+                if tag.lower() == pref.lower():
+                    WINOCR_ZH_LANG = tag
+                    return tag
+        for tag in langs:
+            if tag.lower().startswith("zh"):
+                WINOCR_ZH_LANG = tag
+                return tag
+    except Exception:
+        pass
+    return ""
+
+
+WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
+
 APP_NAME = "SubStudio"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.5"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -195,9 +231,10 @@ def get_ocr_engine():
             log_ui("[OCR] Đang nạp RapidOCR chế độ nhẹ CPU (2 luồng, bỏ xoay góc)...")
             try:
                 # Cap ONNX Runtime threads so Chrome & video playback stay smooth
+                half_cores = max(2, min(4, (os.cpu_count() or 4) // 2))
                 OCR_ENGINE = RapidOCR(
                     det_use_cls=False,
-                    intra_op_num_threads=2,
+                    intra_op_num_threads=half_cores,
                     inter_op_num_threads=1,
                     det_limit_side_len=480,
                 )
@@ -275,7 +312,21 @@ def _run_ocr_gemini(raw_b64, target_lang="vi", add_pinyin=True):
     return src_line, py, tr_line
 
 
-def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="lite"):
+def _run_ocr_winocr(pil_img):
+    lang_tag = _detect_winocr_zh_lang()
+    if not HAS_WINOCR or not lang_tag:
+        return None
+    # Keep strip crisp for WinRT OCR (no heavy downscale needed, WinRT is ultra-fast)
+    res = asyncio.run(_winocr.recognize_pil(pil_img, lang=lang_tag))
+    if not res:
+        return ""
+    raw = (getattr(res, "text", "") or "").strip()
+    # Remove spaces between CJK chars inserted by Windows OCR
+    raw = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", raw)
+    return raw.strip()
+
+
+def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="winocr"):
     global LAST_AI_USED
     t0 = time.time()
     raw_b64 = (image_b64 or "").strip()
@@ -284,64 +335,76 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
     if not raw_b64:
         return {"ok": True, "text": "", "pinyin": "", "translation": "", "ms": 0}
 
-    mode = (ocr_mode or "lite").strip().lower()
+    mode = (ocr_mode or "winocr").strip().lower()
     if mode == "gemini":
         text, py, tr = _run_ocr_gemini(raw_b64, target_lang=target_lang or "vi", add_pinyin=add_pinyin)
         return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": "gemini", "ms": int((time.time() - t0) * 1000)}
 
-    if not HAS_OCR:
-        raise RuntimeError("Bản build này chưa có RapidOCR offline (hãy chọn Gemini Vision).")
-
     img_bytes = base64.b64decode(raw_b64)
     pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-    max_w = 480 if mode == "lite" else 640
-    if pil_img.width > max_w:
-        new_h = max(24, int(pil_img.height * (max_w / pil_img.width)))
-        pil_img = pil_img.resize((max_w, new_h), Image.BILINEAR)
-    arr = np.array(pil_img)
 
-    engine = get_ocr_engine()
-    LAST_AI_USED = time.time()
+    text = ""
+    used_mode = mode
 
-    lines = []
-    if mode == "lite" and pil_img.height <= 95:
-        # Ultra-lightweight single-line mode: skip Detection & Angle Classifier (~60-70% less CPU)
-        try:
-            res_rec, _ = engine(arr, use_det=False, use_cls=False, use_rec=True)
-            if res_rec:
-                for item in res_rec:
-                    if isinstance(item, (list, tuple)) and len(item) >= 2:
-                        txt = str(item[0] or "").strip()
-                        score = float(item[1] or 0)
-                        if txt and score >= 0.50:
-                            lines.append(txt)
-        except Exception:
-            lines = []
+    # Primary fast path: Windows.Media.Ocr (50-100ms, ~5-15% CPU)
+    if mode == "winocr":
+        win_txt = _run_ocr_winocr(pil_img)
+        if win_txt is not None:
+            text = win_txt
+            used_mode = "winocr"
+        elif HAS_OCR:
+            mode = "lite"
+            used_mode = "lite-fallback"
+        else:
+            raise RuntimeError("Máy chưa cài gói ngôn ngữ tiếng Trung (zh-Hans) cho Windows OCR.")
 
-    if not lines:
-        # Full horizontal detection fallback (for tall/2-line subtitles or "full" mode)
-        try:
-            result, _ = engine(arr, use_det=True, use_cls=False, use_rec=True)
-        except TypeError:
-            result, _ = engine(arr)
-        if result:
-            ordered = sorted(result, key=lambda item: (item[0][0][1] // 12, item[0][0][0]))
-            for item in ordered:
-                txt = (item[1] or "").strip()
-                score = float(item[2] or 0)
-                if txt and score >= 0.55:
-                    lines.append(txt)
+    # Secondary path: Single-pass balanced RapidOCR (NO double-pass!)
+    if mode in ("lite", "full"):
+        if not HAS_OCR:
+            raise RuntimeError("Bản build này chưa có RapidOCR offline (hãy dùng Windows OCR hoặc Gemini Vision).")
+        max_w = 512 if mode == "lite" else 640
+        if pil_img.width > max_w:
+            new_h = max(24, int(pil_img.height * (max_w / pil_img.width)))
+            pil_img = pil_img.resize((max_w, new_h), Image.BILINEAR)
+        arr = np.array(pil_img)
 
-    text = " ".join(lines).strip()
+        engine = get_ocr_engine()
+        LAST_AI_USED = time.time()
+        lines = []
+        if mode == "lite" and pil_img.height <= 90:
+            # Strict single-pass rec-only (skips det + cls completely)
+            try:
+                res_rec, _ = engine(arr, use_det=False, use_cls=False, use_rec=True)
+                if res_rec:
+                    for item in res_rec:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2:
+                            t = str(item[0] or "").strip()
+                            if t and float(item[1] or 0) >= 0.50:
+                                lines.append(t)
+            except Exception:
+                pass
+        else:
+            try:
+                result, _ = engine(arr, use_det=True, use_cls=False, use_rec=True)
+            except TypeError:
+                result, _ = engine(arr)
+            if result:
+                ordered = sorted(result, key=lambda item: (item[0][0][1] // 12, item[0][0][0]))
+                for item in ordered:
+                    t = (item[1] or "").strip()
+                    if t and float(item[2] or 0) >= 0.55:
+                        lines.append(t)
+        text = " ".join(lines).strip()
+
     if len(text) < 2 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", text):
         text = ""
     if not text:
-        return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": mode, "ms": int((time.time() - t0) * 1000)}
+        return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": used_mode, "ms": int((time.time() - t0) * 1000)}
 
     cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"
     if cache_key in OCR_TR_CACHE:
         py, tr = OCR_TR_CACHE[cache_key]
-        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": mode, "ms": int((time.time() - t0) * 1000), "cached": True}
+        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "cached": True}
 
     py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[\u4e00-\u9fff]", text)) else ""
     try:
@@ -351,7 +414,7 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
     if len(OCR_TR_CACHE) >= 500:
         OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
     OCR_TR_CACHE[cache_key] = (py, tr)
-    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": mode, "ms": int((time.time() - t0) * 1000)}
+    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": int((time.time() - t0) * 1000)}
 
 
 def unload_models():
@@ -1070,7 +1133,9 @@ class APIHandler(BaseHTTPRequestHandler):
                 "device": DEVICE,
                 "compute_type": COMPUTE_TYPE,
                 "models_loaded": list(MODEL_CACHE.keys()),
-                "ocr_ready": HAS_OCR,
+                "ocr_ready": bool(HAS_OCR or WINOCR_ZH_READY),
+                "winocr_ready": WINOCR_ZH_READY,
+                "rapidocr_ready": HAS_OCR,
                 "gemini_ready": bool((CONFIG.get("gemini_api_key") or "").strip()),
             })
             return
@@ -1101,7 +1166,10 @@ class APIHandler(BaseHTTPRequestHandler):
                 raw = self.rfile.read(length).decode("utf-8") if length else "{}"
                 data = json.loads(raw)
                 ocr_mode = (data.get("ocr_mode") or "lite").strip().lower()
-                if ocr_mode != "gemini" and not HAS_OCR:
+                if ocr_mode not in ("gemini", "winocr") and not HAS_OCR:
+                    self._send_json(503, {"ok": False, "error": "Bản build này chưa có RapidOCR."})
+                    return
+                if ocr_mode == "winocr" and not WINOCR_ZH_READY and not HAS_OCR:
                     self._send_json(503, {"ok": False, "error": "Bản build này chưa có RapidOCR."})
                     return
                 res = _run_ocr_frame(

@@ -63,6 +63,7 @@ const DISPLAY_LABELS = {
 
 let serverOnline = false;
 let serverOcrReady = false;
+let serverWinOcrReady = false;
 let serverGeminiReady = false;
 let pollTimer = null;
 let currentPageUrl = "";
@@ -244,6 +245,7 @@ async function checkServer() {
       const data = await res.json();
       serverOnline = true;
       serverOcrReady = Boolean(data.ocr_ready);
+      serverWinOcrReady = Boolean(data.winocr_ready);
       serverGeminiReady = Boolean(data.gemini_ready);
       serverDot.classList.add("ok");
       const dev = (data.device || "cpu").toUpperCase();
@@ -474,7 +476,7 @@ init();
 
 function updateOcrUI() {
   if (!ocrToggleBtn || !ocrStatusHint) return;
-  const eng = currentState.ocrEngine || "lite";
+  const eng = currentState.ocrEngine || "winocr";
   const onDemand = Boolean(currentState.ocrOnDemand);
   if (ocrEngineSelect) ocrEngineSelect.value = eng;
   if (ocrOnDemandCheck) ocrOnDemandCheck.checked = onDemand;
@@ -495,8 +497,8 @@ function updateOcrUI() {
     return;
   }
   if (eng !== "gemini" && !serverOcrReady) {
-    ocrStatusHint.innerHTML = 'Cần cập nhật <b>app SubStudio lên v1.5.2</b> để dùng RapidOCR offline.';
-    ocrToggleBtn.textContent = "Cần bản v1.5.2";
+    ocrStatusHint.innerHTML = 'Cần cập nhật <b>app SubStudio lên v1.5.5</b> để dùng RapidOCR offline.';
+    ocrToggleBtn.textContent = "Cần bản v1.5.5";
     ocrToggleBtn.disabled = true;
     if (ocrShotBtn) ocrShotBtn.disabled = true;
     return;
@@ -504,7 +506,7 @@ function updateOcrUI() {
   ocrToggleBtn.disabled = false;
   if (ocrShotBtn) ocrShotBtn.disabled = false;
   if (isOcrActive) {
-    const label = eng === "gemini" ? "Gemini Vision (0% CPU)" : (eng === "lite" ? "Siêu nhẹ (bỏ dò khung)" : "Chuẩn xác (full)");
+    const label = eng === "gemini" ? "Gemini Vision (0% CPU)" : (eng === "winocr" ? (serverWinOcrReady ? "Windows OCR (siêu nhanh)" : "RapidOCR dự phòng") : (eng === "lite" ? "RapidOCR cân bằng" : "RapidOCR chuẩn xác"));
     ocrStatusHint.innerHTML = onDemand
       ? `Chế độ <b>${label}</b> đang chờ — bấm phím <b>Q</b> để dịch câu hiện tại (0% CPU nền).`
       : `Đang quét bằng <b>${label}</b>. Nếu lệch khung, bấm <b>Chỉnh vùng quét</b>.`;
@@ -535,13 +537,13 @@ ocrToggleBtn?.addEventListener("click", async () => {
     await pushState({
       mode: "ocr",
       enabled: true,
-      ocrEngine: ocrEngineSelect?.value || "lite",
+      ocrEngine: ocrEngineSelect?.value || "winocr",
       ocrOnDemand: Boolean(ocrOnDemandCheck?.checked),
     });
-    setStatus("Đã bật chế độ Quét Sub Cứng (OCR).");
+    setProgress(null, "Đã bật chế độ Quét Sub Cứng (OCR).");
   } else {
     await pushState({ mode: "auto" });
-    setStatus("Đã dừng Quét Sub Cứng.");
+    setProgress(null, "Đã dừng Quét Sub Cứng.");
   }
   updateOcrUI();
 });
@@ -550,7 +552,7 @@ ocrShotBtn?.addEventListener("click", async () => {
   await pushState({
     mode: "ocr",
     enabled: true,
-    ocrEngine: ocrEngineSelect?.value || "lite",
+    ocrEngine: ocrEngineSelect?.value || "winocr",
   });
   await sendToActiveTab({ type: "TRIGGER_OCR_SHOT" });
   window.close();

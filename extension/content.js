@@ -15,7 +15,7 @@
 
   let state = {
     mode: "srt",
-    ocrEngine: "lite",
+    ocrEngine: "winocr",
     ocrOnDemand: false,            // "ai" | "auto" | "srt"
     enabled: true,
     hideNativeCC: true,
@@ -948,8 +948,8 @@
     if (!force && (state.mode !== "ocr" || !state.enabled || state.ocrOnDemand)) return;
     if (ocrEditorEl || ocrBusy) return;
     if (!force && document.hidden) return;
-    const eng = state.ocrEngine || "lite";
-    const cooldown = eng === "gemini" ? 1800 : 1100;
+    const eng = state.ocrEngine || "winocr";
+    const cooldown = eng === "gemini" ? 1800 : (eng === "winocr" ? 450 : 600);
     const now = Date.now();
     if (!force && now - ocrLastSentAt < cooldown) return;
     const video = getActiveVideoForOcr();
@@ -1001,7 +1001,7 @@
     if (state.mode === "ocr" && state.enabled && !state.ocrOnDemand) {
       if (!ocrTimer) {
         ocrPrevLuma = null;
-        ocrTimer = setInterval(() => pollOcrOnce(false), 900);
+        ocrTimer = setInterval(() => pollOcrOnce(false), 450);
         pollOcrOnce(false);
       }
     } else if (ocrTimer) {

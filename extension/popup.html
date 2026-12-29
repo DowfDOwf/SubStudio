@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>SubStudio v1.5.2</title>
+  <title>SubStudio v1.5.5</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -241,7 +241,7 @@
 <body>
   <div class="header">
     <span class="brand">SubStudio</span>
-    <span class="badge">v1.5.2</span>
+    <span class="badge">v1.5.5</span>
   </div>
 
   <div class="server-bar">
@@ -319,8 +319,9 @@
       <div class="row" style="margin-bottom:7px;">
         <label><span>Chế độ OCR</span></label>
         <select id="ocrEngineSelect">
-          <option value="lite" selected>Siêu nhẹ (bỏ dò khung · CPU thấp)</option>
-          <option value="full">Chuẩn xác (dò khung đầy đủ)</option>
+          <option value="winocr" selected>Windows OCR (siêu nhanh · 5–15% CPU)</option>
+          <option value="lite">RapidOCR cân bằng (không cần gói Windows)</option>
+          <option value="full">RapidOCR chuẩn xác (2 dòng / font khó)</option>
           <option value="gemini">Gemini Vision (0% CPU · cần Key)</option>
         </select>
       </div>

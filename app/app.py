@@ -81,7 +81,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -970,7 +970,8 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
         "1. Chia câu ngắn gọn dễ đọc (mỗi câu khoảng 2–4 giây, không dồn câu quá dài).\n"
         "2. Giữ timestamp chính xác định dạng HH:MM:SS,mmm --> HH:MM:SS,mmm và tăng dần liên tục.\n"
         f"3. {format_rule}\n"
-        "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
+        "4. PHẢI tạo phụ đề đầy đủ liên tục từ GIÂY ĐẦU đến GIÂY CUỐI của đoạn video này, TUYỆT ĐỐI KHÔNG dừng sớm giữa chừng.\n"
+        "5. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
         + vi_strict
     )
     sys_text = (
@@ -1007,12 +1008,29 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
 
     parsed_cues = []
     for ci, (st_s, ed_s) in enumerate(chunks, start=1):
+        if ci > 1:
+            time.sleep(2.5)  # Gentle pacing to reduce Free-Tier 429/503 spikes
         if st_s is not None and ed_s is not None:
             log_ui(f"[Gemini AI] Đang xử lý đoạn {ci}/{len(chunks)} ({_fmt_mmss(st_s)} → {_fmt_mmss(ed_s)})...")
         try:
-            chunk_cues = _call_gemini_srt_chunk(clean_url, api_key, candidates, sys_text, prompt, st_s, ed_s)
-            log_ui(f"[Gemini AI] Xong đoạn {ci}/{len(chunks)}: {len(chunk_cues)} câu.")
-            parsed_cues.extend(chunk_cues)
+            cur_st = st_s
+            chunk_total = []
+            # Automatically fill missing tail if Gemini stops > 90s early inside a chunk!
+            for attempt in range(3):
+                part_cues = _call_gemini_srt_chunk(clean_url, api_key, candidates, sys_text, prompt, cur_st, ed_s)
+                chunk_total.extend(part_cues)
+                if cur_st is None or ed_s is None:
+                    break
+                last_end_s = max(c[1] for c in part_cues) // 1000
+                gap_s = ed_s - last_end_s
+                if gap_s <= 90 or last_end_s <= cur_st + 20:
+                    break
+                if attempt < 2:
+                    cur_st = last_end_s
+                    log_ui(f"[Gemini AI] Đoạn {ci}/{len(chunks)} dừng sớm tại {_fmt_mmss(cur_st)} -> tự bù tiếp ({_fmt_mmss(cur_st)} → {_fmt_mmss(ed_s)})...")
+                    time.sleep(2.0)
+            log_ui(f"[Gemini AI] Xong đoạn {ci}/{len(chunks)}: {len(chunk_total)} câu.")
+            parsed_cues.extend(chunk_total)
         except Exception as exc:
             if len(chunks) == 1:
                 raise

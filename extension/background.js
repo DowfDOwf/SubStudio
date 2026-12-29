@@ -85,7 +85,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg?.type === "CAPTURE_VISIBLE_TAB") {
     const windowId = sender?.tab?.windowId ?? null;
-    chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 82 }, (dataUrl) => {
+    chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 65 }, (dataUrl) => {
       if (chrome.runtime.lastError || !dataUrl) {
         sendResponse({ ok: false, error: chrome.runtime.lastError?.message || "Capture failed" });
       } else {

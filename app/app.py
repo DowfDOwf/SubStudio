@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as cf_wait
 import base64
 import gc
 import io
@@ -80,7 +81,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.5.8"
+APP_VERSION = "1.5.9"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -312,6 +313,56 @@ def _run_ocr_gemini(raw_b64, target_lang="vi", add_pinyin=True):
     return src_line, py, tr_line
 
 
+
+def _translate_google_client(text, target_lang="vi", source_lang="auto", client="gtx"):
+    params = urllib.parse.urlencode({
+        "client": client,
+        "sl": source_lang,
+        "tl": target_lang,
+        "dt": "t",
+        "q": text,
+    })
+    url = f"https://translate.googleapis.com/translate_a/single?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=2.5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list) and data and isinstance(data[0], list):
+        return "".join(item[0] for item in data[0] if item and item[0]).strip()
+    return ""
+
+
+def translate_fast(text, target_lang="vi", source_lang="auto"):
+    clean = (text or "").strip()
+    if not clean:
+        return ""
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        futs = [
+            pool.submit(_translate_google_client, clean, target_lang, source_lang, "gtx"),
+            pool.submit(_translate_google_client, clean, target_lang, source_lang, "dict-chrome-ex"),
+        ]
+        done, _ = cf_wait(futs, timeout=2.8, return_when=FIRST_COMPLETED)
+        for fut in done:
+            try:
+                res = fut.result()
+                if res:
+                    return res
+            except Exception:
+                pass
+        # Check remaining future briefly if first failed/empty
+        remaining = [f for f in futs if f not in done]
+        for fut in remaining:
+            try:
+                res = fut.result(timeout=1.5)
+                if res:
+                    return res
+            except Exception:
+                pass
+    finally:
+        pool.shutdown(wait=False)
+    return translate_single(clean, target_lang=target_lang, source_lang=source_lang)
+
+
 def _run_ocr_winocr(pil_img):
     lang_tag = _detect_winocr_zh_lang()
     if not HAS_WINOCR or not lang_tag:
@@ -418,7 +469,7 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
 
     py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[\u4e00-\u9fff]", text)) else ""
     try:
-        tr = translate_single(text, target_lang=target_lang or "vi", source_lang=source_lang or "auto")
+        tr = translate_fast(text, target_lang=target_lang or "vi", source_lang=source_lang or "auto")
     except Exception:
         tr = ""
     if len(OCR_TR_CACHE) >= 500:

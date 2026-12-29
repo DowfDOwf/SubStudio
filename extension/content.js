@@ -936,7 +936,7 @@
         const ctx = c.getContext("2d");
         ctx.drawImage(img, x, y, w, h, 0, 0, c.width, c.height);
         const diff = computeLumaDiff(c);
-        resolve({ diff, jpeg: c.toDataURL("image/jpeg", 0.72) });
+        resolve({ diff, jpeg: c.toDataURL("image/jpeg", 0.62) });
       };
       img.onerror = () => resolve(null);
       img.src = dataUrl;
@@ -949,7 +949,7 @@
     if (ocrEditorEl || ocrBusy) return;
     if (!force && document.hidden) return;
     const eng = state.ocrEngine || "winocr";
-    const cooldown = eng === "gemini" ? 1800 : (eng === "winocr" ? 450 : 600);
+    const cooldown = eng === "gemini" ? 1800 : (eng === "winocr" ? 200 : 600);
     const now = Date.now();
     if (!force && now - ocrLastSentAt < cooldown) return;
     const video = getActiveVideoForOcr();
@@ -962,7 +962,7 @@
         if (!cap?.ok || !cap.dataUrl) return;
         const cropped = await cropImageDataUrl(cap.dataUrl, vr);
         if (!cropped) return;
-        if (!force && cropped.diff < 2.2) return;
+        if (!force && cropped.diff < 1.5) return;
         ocrLastSentAt = Date.now();
         if (force) ocrLines = ["Đang đọc & dịch..."];
         chrome.runtime.sendMessage(
@@ -985,6 +985,7 @@
               ocrLines = force ? ["Không thấy chữ trong vùng quét."] : [];
               return;
             }
+            if (ocrLines.length && ocrLines[0] === res.text) return;
             const next = [res.text];
             if (res.pinyin) next.push(res.pinyin);
             if (res.translation) next.push(res.translation);
@@ -1001,7 +1002,7 @@
     if (state.mode === "ocr" && state.enabled && !state.ocrOnDemand) {
       if (!ocrTimer) {
         ocrPrevLuma = null;
-        ocrTimer = setInterval(() => pollOcrOnce(false), 450);
+        ocrTimer = setInterval(() => pollOcrOnce(false), 200);
         pollOcrOnce(false);
       }
     } else if (ocrTimer) {

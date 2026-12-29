@@ -75,11 +75,41 @@ async function translateText(text, targetLang = "vi", sourceLang = "auto") {
   return task;
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "TRANSLATE") {
     translateText(msg.text, msg.targetLang || "vi", msg.sourceLang || "auto")
       .then((translated) => sendResponse({ ok: true, translated }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg?.type === "CAPTURE_VISIBLE_TAB") {
+    const windowId = sender?.tab?.windowId ?? null;
+    chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 82 }, (dataUrl) => {
+      if (chrome.runtime.lastError || !dataUrl) {
+        sendResponse({ ok: false, error: chrome.runtime.lastError?.message || "Capture failed" });
+      } else {
+        sendResponse({ ok: true, dataUrl });
+      }
+    });
+    return true;
+  }
+
+  if (msg?.type === "OCR_FRAME") {
+    fetch("http://127.0.0.1:8765/ocr", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(msg.payload || {}),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          sendResponse({ ok: false, status: res.status, error: data.error || `HTTP ${res.status}` });
+        } else {
+          sendResponse(data);
+        }
+      })
+      .catch((err) => sendResponse({ ok: false, offline: true, error: String(err) }));
     return true;
   }
 });

@@ -8,10 +8,12 @@ const progressBar = document.getElementById("progressBar");
 
 const tabAi = document.getElementById("tabAi");
 const tabAuto = document.getElementById("tabAuto");
+const tabOcr = document.getElementById("tabOcr");
 const tabSrt = document.getElementById("tabSrt");
 const tabVocab = document.getElementById("tabVocab");
 const panelAi = document.getElementById("panelAi");
 const panelAuto = document.getElementById("panelAuto");
+const panelOcr = document.getElementById("panelOcr");
 const panelSrt = document.getElementById("panelSrt");
 const panelVocab = document.getElementById("panelVocab");
 
@@ -35,6 +37,9 @@ const exportVocabBtn = document.getElementById("exportVocabBtn");
 const clearVocabBtn = document.getElementById("clearVocabBtn");
 
 const hideNativeCCCheck = document.getElementById("hideNativeCC");
+const ocrStatusHint = document.getElementById("ocrStatusHint");
+const ocrToggleBtn = document.getElementById("ocrToggleBtn");
+const ocrEditRegionBtn = document.getElementById("ocrEditRegionBtn");
 const toggleBtn = document.getElementById("toggleBtn");
 const displayModeBtn = document.getElementById("displayModeBtn");
 const autoPauseBtn = document.getElementById("autoPauseBtn");
@@ -54,6 +59,7 @@ const DISPLAY_LABELS = {
 };
 
 let serverOnline = false;
+let serverOcrReady = false;
 let pollTimer = null;
 let currentPageUrl = "";
 
@@ -99,14 +105,17 @@ function setProgress(pct, msg) {
 function switchTab(name) {
   tabAi.classList.toggle("active", name === "ai");
   tabAuto.classList.toggle("active", name === "auto");
+  tabOcr.classList.toggle("active", name === "ocr");
   tabSrt.classList.toggle("active", name === "srt");
   tabVocab.classList.toggle("active", name === "vocab");
   panelAi.classList.toggle("active", name === "ai");
   panelAuto.classList.toggle("active", name === "auto");
+  panelOcr.classList.toggle("active", name === "ocr");
   panelSrt.classList.toggle("active", name === "srt");
   panelVocab.classList.toggle("active", name === "vocab");
 
   if (name === "auto") pushState({ mode: "auto" });
+  else if (name === "ocr") updateOcrUI();
   else if (name === "srt" || (name === "ai" && currentState.cueCount > 0)) pushState({ mode: "srt" });
   else if (name === "vocab") loadVocab();
 }
@@ -230,15 +239,19 @@ async function checkServer() {
     if (res.ok) {
       const data = await res.json();
       serverOnline = true;
+      serverOcrReady = Boolean(data.ocr_ready);
       serverDot.classList.add("ok");
       const dev = (data.device || "cpu").toUpperCase();
       serverText.textContent = `App SubStudio sẵn sàng (${dev})`;
       generateBtn.disabled = Boolean(pollTimer);
+      updateOcrUI();
       return;
     }
   } catch (_e) {}
   serverOnline = false;
+  serverOcrReady = false;
   serverDot.classList.remove("ok");
+  updateOcrUI();
   serverText.textContent = "Chưa mở app SubStudio trên máy tính";
   generateBtn.disabled = true;
 }
@@ -343,6 +356,7 @@ downloadBtn.addEventListener("click", async () => {
 
 tabAi.addEventListener("click", () => switchTab("ai"));
 tabAuto.addEventListener("click", () => switchTab("auto"));
+tabOcr.addEventListener("click", () => switchTab("ocr"));
 tabSrt.addEventListener("click", () => switchTab("srt"));
 tabVocab.addEventListener("click", () => switchTab("vocab"));
 
@@ -426,6 +440,7 @@ async function init() {
     currentState = { ...currentState, ...res };
     if (res.pageUrl) currentPageUrl = res.pageUrl;
     if (res.mode === "auto") switchTab("auto");
+    else if (res.mode === "ocr") switchTab("ocr");
     updateUI();
   }
   await checkServer();
@@ -450,3 +465,47 @@ async function init() {
 }
 
 init();
+
+function updateOcrUI() {
+  if (!ocrToggleBtn || !ocrStatusHint) return;
+  const isOcrActive = currentState.mode === "ocr" && currentState.enabled;
+  if (!serverOnline) {
+    ocrStatusHint.innerHTML = 'Hãy mở <b>app SubStudio</b> trên máy tính để bật quét sub cứng nhanh.';
+    ocrToggleBtn.textContent = "Chưa mở App";
+    ocrToggleBtn.disabled = true;
+    return;
+  }
+  if (!serverOcrReady) {
+    ocrStatusHint.innerHTML = 'Cần cập nhật <b>app SubStudio lên v1.5.0</b> để dùng Quét Sub Cứng (cổng 8765 vẫn tương thích cho AI/Auto CC).';
+    ocrToggleBtn.textContent = "Cần bản v1.5.0";
+    ocrToggleBtn.disabled = true;
+    return;
+  }
+  ocrToggleBtn.disabled = false;
+  if (isOcrActive) {
+    ocrStatusHint.innerHTML = 'Đang quét phụ đề cứng bằng <b>RapidOCR offline</b>. Nếu chữ lệch khung, bấm <b>Chỉnh vùng quét</b>.';
+    ocrToggleBtn.textContent = "Dừng quét";
+    ocrToggleBtn.className = "danger";
+  } else {
+    ocrStatusHint.innerHTML = 'Sẵn sàng quét sub cứng (<b>RapidOCR offline</b>). Khung mặc định đã đặt sẵn — bấm là chạy!';
+    ocrToggleBtn.textContent = "Bắt đầu quét";
+    ocrToggleBtn.className = "primary";
+  }
+}
+
+ocrToggleBtn?.addEventListener("click", async () => {
+  const nextOn = !(currentState.mode === "ocr" && currentState.enabled);
+  if (nextOn) {
+    await pushState({ mode: "ocr", enabled: true });
+    setStatus("Đang bật Quét Sub Cứng (OCR)...");
+  } else {
+    await pushState({ mode: "auto" });
+    setStatus("Đã dừng Quét Sub Cứng.");
+  }
+  updateOcrUI();
+});
+
+ocrEditRegionBtn?.addEventListener("click", async () => {
+  await sendToActiveTab({ type: "OPEN_OCR_EDITOR" });
+  window.close();
+});

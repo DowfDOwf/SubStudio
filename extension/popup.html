@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>SubStudio v1.4.4</title>
+  <title>SubStudio v1.5.0</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -241,7 +241,7 @@
 <body>
   <div class="header">
     <span class="brand">SubStudio</span>
-    <span class="badge">v1.4.4</span>
+    <span class="badge">v1.5.0</span>
   </div>
 
   <div class="server-bar">
@@ -259,6 +259,7 @@
   <div class="tabs">
     <button id="tabAi" class="tab active">AI</button>
     <button id="tabAuto" class="tab">Auto CC</button>
+    <button id="tabOcr" class="tab">OCR</button>
     <button id="tabSrt" class="tab">File .SRT</button>
     <button id="tabVocab" class="tab">Từ vựng (<span id="vocabCount">0</span>)</button>
   </div>
@@ -309,6 +310,18 @@
     <div class="card">
       <div class="hint">
         Tự bắt & dịch nhanh phụ đề mềm (<b>CC</b>) trên <b>YouTube, Bilibili (.com/.tv), iQIYI (iq.com), WeTV (.vip/.tv), Youku (.com/.tv), MangoTV, Viki, Netflix</b> và các web HTML5 (không cần mở app SubStudio).
+      </div>
+    </div>
+  </div>
+
+  <div id="panelOcr" class="panel">
+    <div class="card">
+      <div id="ocrStatusHint" class="hint" style="margin-bottom:8px;">
+        Quét phụ đề <b>cứng (hardsub)</b> ngay trên màn hình bằng <b>RapidOCR offline</b> qua app SubStudio. Khung mặc định đã đặt sẵn — bấm là chạy!
+      </div>
+      <div class="btn-row" style="margin-bottom:0;">
+        <button id="ocrToggleBtn" class="primary">Bắt đầu quét</button>
+        <button id="ocrEditRegionBtn" class="secondary">Chỉnh vùng quét</button>
       </div>
     </div>
   </div>

@@ -34,6 +34,13 @@
   let captionObserver = null;
   let lastLiveRaw = "";
   let liveTranslated = "";
+  let ocrLines = [];
+  let ocrTimer = null;
+  let ocrBusy = false;
+  let ocrEditorEl = null;
+  let ocrPrevLuma = null;
+  let ocrRegion = { x: 0.15, y: 0.78, w: 0.70, h: 0.14 }; // Default centered subtitle zone
+  const OCR_REGION_KEY = "substudioOcrRegions";
   let liveDebounceTimer = null;
   let pendingReqId = 0;
 
@@ -710,6 +717,274 @@
     );
   }
 
+
+  function loadOcrRegion() {
+    try {
+      chrome.storage.local.get([OCR_REGION_KEY], (res) => {
+        const map = res?.[OCR_REGION_KEY] || {};
+        const saved = map[window.location.hostname];
+        if (saved && saved.w > 0.05 && saved.h > 0.03) {
+          ocrRegion = saved;
+        }
+      });
+    } catch (_e) {}
+  }
+
+  function saveOcrRegion(reg) {
+    ocrRegion = {
+      x: Math.max(0, Math.min(0.9, reg.x)),
+      y: Math.max(0, Math.min(0.92, reg.y)),
+      w: Math.max(0.12, Math.min(1 - reg.x, reg.w)),
+      h: Math.max(0.05, Math.min(1 - reg.y, reg.h)),
+    };
+    try {
+      chrome.storage.local.get([OCR_REGION_KEY], (res) => {
+        const map = res?.[OCR_REGION_KEY] || {};
+        map[window.location.hostname] = ocrRegion;
+        chrome.storage.local.set({ [OCR_REGION_KEY]: map });
+      });
+    } catch (_e) {}
+  }
+
+  function getActiveVideoForOcr() {
+    if (typeof getActiveVideo === "function") {
+      const v = getActiveVideo();
+      if (v) return v;
+    }
+    const vids = Array.from(document.querySelectorAll("video")).filter((v) => {
+      const r = v.getBoundingClientRect();
+      return r.width >= 200 && r.height >= 120;
+    });
+    vids.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    });
+    return vids[0] || null;
+  }
+
+  function closeOcrEditor() {
+    if (ocrEditorEl) {
+      ocrEditorEl.remove();
+      ocrEditorEl = null;
+    }
+  }
+
+  function openOcrEditor() {
+    closeOcrEditor();
+    const video = getActiveVideoForOcr();
+    if (!video) return;
+    const vr = video.getBoundingClientRect();
+    let draft = { ...ocrRegion };
+
+    const wrap = document.createElement("div");
+    wrap.style.cssText = `
+      position: fixed;
+      z-index: 2147483647;
+      border: 2px dashed #facc15;
+      background: rgba(250, 204, 21, 0.12);
+      border-radius: 6px;
+      cursor: move;
+      box-sizing: border-box;
+      user-select: none;
+    `;
+
+    const applyBox = () => {
+      wrap.style.left = `${vr.left + draft.x * vr.width}px`;
+      wrap.style.top = `${vr.top + draft.y * vr.height}px`;
+      wrap.style.width = `${draft.w * vr.width}px`;
+      wrap.style.height = `${draft.h * vr.height}px`;
+    };
+    applyBox();
+
+    const bar = document.createElement("div");
+    bar.style.cssText = `
+      position: absolute;
+      left: 50%;
+      top: -36px;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 6px;
+      background: rgba(15, 17, 23, 0.94);
+      border: 1px solid rgba(250, 204, 21, 0.5);
+      border-radius: 8px;
+      padding: 4px 8px;
+      white-space: nowrap;
+      font-family: "Segoe UI", Arial, sans-serif;
+      font-size: 12px;
+      cursor: default;
+    `;
+    const btnStyle = "border:none;border-radius:5px;padding:3px 9px;font-weight:600;cursor:pointer;font-size:11.5px;";
+    bar.innerHTML = `
+      <span style="color:#facc15;align-self:center;margin-right:2px;">Kéo khung bao quanh sub cứng</span>
+      <button data-act="save" style="${btnStyle}background:#facc15;color:#0f1117;">Lưu</button>
+      <button data-act="reset" style="${btnStyle}background:#1e293b;color:#f8fafc;">Mặc định</button>
+      <button data-act="cancel" style="${btnStyle}background:#3b151a;color:#fca5a5;">Hủy</button>
+    `;
+    wrap.appendChild(bar);
+
+    const handle = document.createElement("div");
+    handle.style.cssText = `
+      position: absolute;
+      right: -5px;
+      bottom: -5px;
+      width: 14px;
+      height: 14px;
+      background: #facc15;
+      border-radius: 3px;
+      cursor: nwse-resize;
+    `;
+    wrap.appendChild(handle);
+
+    let dragMode = null;
+    let startX = 0, startY = 0;
+    let startDraft = null;
+
+    wrap.addEventListener("mousedown", (e) => {
+      if (e.target.closest("button")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragMode = e.target === handle ? "resize" : "move";
+      startX = e.clientX;
+      startY = e.clientY;
+      startDraft = { ...draft };
+    });
+
+    const onMove = (e) => {
+      if (!dragMode) return;
+      const dx = (e.clientX - startX) / vr.width;
+      const dy = (e.clientY - startY) / vr.height;
+      if (dragMode === "move") {
+        draft.x = Math.max(0, Math.min(1 - startDraft.w, startDraft.x + dx));
+        draft.y = Math.max(0, Math.min(1 - startDraft.h, startDraft.y + dy));
+      } else {
+        draft.w = Math.max(0.12, Math.min(1 - startDraft.x, startDraft.w + dx));
+        draft.h = Math.max(0.05, Math.min(1 - startDraft.y, startDraft.h + dy));
+      }
+      applyBox();
+    };
+    const onUp = () => { dragMode = null; };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+
+    bar.addEventListener("click", (e) => {
+      const act = e.target?.dataset?.act;
+      if (!act) return;
+      e.stopPropagation();
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (act === "save") {
+        saveOcrRegion(draft);
+        ocrPrevLuma = null;
+      } else if (act === "reset") {
+        saveOcrRegion({ x: 0.15, y: 0.78, w: 0.70, h: 0.14 });
+        ocrPrevLuma = null;
+      }
+      closeOcrEditor();
+    });
+
+    document.documentElement.appendChild(wrap);
+    ocrEditorEl = wrap;
+  }
+
+  function computeLumaDiff(canvas) {
+    const tmp = document.createElement("canvas");
+    tmp.width = 32;
+    tmp.height = 8;
+    const tctx = tmp.getContext("2d");
+    tctx.drawImage(canvas, 0, 0, 32, 8);
+    const data = tctx.getImageData(0, 0, 32, 8).data;
+    const cur = new Float32Array(32 * 8);
+    let diff = 999;
+    for (let i = 0; i < 32 * 8; i++) {
+      cur[i] = data[i * 4] * 0.299 + data[i * 4 + 1] * 0.587 + data[i * 4 + 2] * 0.114;
+    }
+    if (ocrPrevLuma) {
+      let sum = 0;
+      for (let i = 0; i < cur.length; i++) sum += Math.abs(cur[i] - ocrPrevLuma[i]);
+      diff = sum / cur.length;
+    }
+    ocrPrevLuma = cur;
+    return diff;
+  }
+
+  function cropImageDataUrl(dataUrl, vr) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const sxRatio = img.width / window.innerWidth;
+        const syRatio = img.height / window.innerHeight;
+        const x = Math.max(0, (vr.left + ocrRegion.x * vr.width) * sxRatio);
+        const y = Math.max(0, (vr.top + ocrRegion.y * vr.height) * syRatio);
+        const w = Math.max(20, ocrRegion.w * vr.width * sxRatio);
+        const h = Math.max(12, ocrRegion.h * vr.height * syRatio);
+        const c = document.createElement("canvas");
+        c.width = Math.min(960, Math.round(w));
+        c.height = Math.round((c.width / w) * h);
+        const ctx = c.getContext("2d");
+        ctx.drawImage(img, x, y, w, h, 0, 0, c.width, c.height);
+        const diff = computeLumaDiff(c);
+        resolve({ diff, jpeg: c.toDataURL("image/jpeg", 0.85) });
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    });
+  }
+
+  function pollOcrOnce() {
+    if (state.mode !== "ocr" || !state.enabled || ocrEditorEl || ocrBusy) return;
+    const video = getActiveVideoForOcr();
+    if (!video) return;
+    const vr = video.getBoundingClientRect();
+    ocrBusy = true;
+    chrome.runtime.sendMessage({ type: "CAPTURE_VISIBLE_TAB" }, async (cap) => {
+      try {
+        if (!cap?.ok || !cap.dataUrl) return;
+        const cropped = await cropImageDataUrl(cap.dataUrl, vr);
+        if (!cropped || cropped.diff < 6.5) return; // Skip unchanged frames
+        chrome.runtime.sendMessage(
+          {
+            type: "OCR_FRAME",
+            payload: {
+              image: cropped.jpeg,
+              target_lang: state.targetLang || "vi",
+              source_lang: "auto",
+              add_pinyin: true,
+            },
+          },
+          (res) => {
+            if (!res?.ok) return;
+            if (!res.text) {
+              ocrLines = [];
+              return;
+            }
+            const next = [res.text];
+            if (res.pinyin) next.push(res.pinyin);
+            if (res.translation) next.push(res.translation);
+            ocrLines = next;
+          }
+        );
+      } finally {
+        ocrBusy = false;
+      }
+    });
+  }
+
+  function syncOcrLoop() {
+    if (state.mode === "ocr" && state.enabled) {
+      if (!ocrTimer) {
+        ocrPrevLuma = null;
+        ocrTimer = setInterval(pollOcrOnce, 450);
+        pollOcrOnce();
+      }
+    } else if (ocrTimer) {
+      clearInterval(ocrTimer);
+      ocrTimer = null;
+      ocrLines = [];
+      ocrPrevLuma = null;
+    }
+  }
+
   function startCaptionObserver() {
     if (captionObserver) captionObserver.disconnect();
     captionObserver = new MutationObserver(() => handleLiveCaptionChange());
@@ -730,6 +1005,10 @@
         if (raw !== lastLiveRaw) handleLiveCaptionChange();
         if (raw) renderLines(el, liveTranslated ? [raw, liveTranslated] : [raw, "Đang dịch..."]);
         else renderLines(el, null);
+      } else if (state.mode === "ocr") {
+        const safeBottomPct = Math.max(2, Math.min(45, Math.round((1 - ocrRegion.y) * 100) + 2));
+        el.style.bottom = `${safeBottomPct}%`;
+        renderLines(el, ocrLines.length ? ocrLines : null);
       } else if (cues.length > 0) {
         const t = video.currentTime - state.offsetSec;
         const idx = findCueIndex(t);
@@ -833,7 +1112,9 @@
       const video = getActiveVideo();
       if (video && state.enabled) {
         ensureOverlay(video);
-        startCaptionObserver();
+        loadOcrRegion();
+  syncOcrLoop();
+  startCaptionObserver();
         syncHideNativeCC();
       }
     };
@@ -906,8 +1187,15 @@
         handleLiveCaptionChange();
       }
       syncHideNativeCC();
+      syncOcrLoop();
       persistState();
       sendResponse({ ok: true, state });
+      return true;
+    }
+
+    if (msg.type === "OPEN_OCR_EDITOR") {
+      openOcrEditor();
+      sendResponse({ ok: true });
       return true;
     }
   });

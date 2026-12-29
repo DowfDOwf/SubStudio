@@ -1,4 +1,6 @@
+import base64
 import gc
+import io
 import hashlib
 import json
 import logging
@@ -33,8 +35,16 @@ try:
 except Exception:
     HAS_PINYIN = False
 
+try:
+    import numpy as np
+    from PIL import Image
+    from rapidocr_onnxruntime import RapidOCR
+    HAS_OCR = True
+except Exception:
+    HAS_OCR = False
+
 APP_NAME = "SubStudio"
-APP_VERSION = "1.4.6"
+APP_VERSION = "1.5.0"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -120,6 +130,9 @@ CONFIG = load_config()
 JOBS = {}
 MODEL_CACHE = {}
 MODEL_LOCK = threading.Lock()
+OCR_ENGINE = None
+OCR_LOCK = threading.Lock()
+OCR_TR_CACHE = {}
 LAST_AI_USED = 0.0
 UI_QUEUE = queue.Queue()
 
@@ -173,10 +186,74 @@ def get_whisper_model(model_name):
         return MODEL_CACHE[model_name]
 
 
+def get_ocr_engine():
+    global OCR_ENGINE
+    if not HAS_OCR:
+        raise RuntimeError("Chưa cài đặt rapidocr-onnxruntime trong bản build này.")
+    with OCR_LOCK:
+        if OCR_ENGINE is None:
+            log_ui("[OCR] Đang nạp RapidOCR (offline)...")
+            OCR_ENGINE = RapidOCR()
+            log_ui("[OCR] RapidOCR đã sẵn sàng.")
+        return OCR_ENGINE
+
+
+def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True):
+    global LAST_AI_USED
+    t0 = time.time()
+    raw_b64 = (image_b64 or "").strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    if not raw_b64:
+        return {"ok": True, "text": "", "pinyin": "", "translation": "", "ms": 0}
+    img_bytes = base64.b64decode(raw_b64)
+    pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    arr = np.array(pil_img)
+
+    engine = get_ocr_engine()
+    LAST_AI_USED = time.time()
+    result, _ = engine(arr)
+    lines = []
+    if result:
+        # Sort top-to-bottom, then left-to-right
+        ordered = sorted(result, key=lambda item: (item[0][0][1] // 12, item[0][0][0]))
+        for item in ordered:
+            txt = (item[1] or "").strip()
+            score = float(item[2] or 0)
+            if txt and score >= 0.55:
+                lines.append(txt)
+    text = " ".join(lines).strip()
+    # Filter obvious punctuation/UI noise
+    if len(text) < 2 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", text):
+        text = ""
+    if not text:
+        return {"ok": True, "text": "", "pinyin": "", "translation": "", "ms": int((time.time() - t0) * 1000)}
+
+    cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"
+    if cache_key in OCR_TR_CACHE:
+        py, tr = OCR_TR_CACHE[cache_key]
+        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "ms": int((time.time() - t0) * 1000), "cached": True}
+
+    py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[\u4e00-\u9fff]", text)) else ""
+    try:
+        tr = translate_single(text, target_lang=target_lang or "vi", source_lang=source_lang or "auto")
+    except Exception:
+        tr = ""
+    if len(OCR_TR_CACHE) >= 500:
+        OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
+    OCR_TR_CACHE[cache_key] = (py, tr)
+    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "ms": int((time.time() - t0) * 1000)}
+
+
 def unload_models():
+    global OCR_ENGINE
     with MODEL_LOCK:
         count = len(MODEL_CACHE)
         MODEL_CACHE.clear()
+    with OCR_LOCK:
+        if OCR_ENGINE is not None:
+            OCR_ENGINE = None
+            count += 1
     gc.collect()
     if count > 0:
         log_ui(f"[RAM] Đã giải phóng {count} model Whisper khỏi bộ nhớ.")
@@ -884,6 +961,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 "device": DEVICE,
                 "compute_type": COMPUTE_TYPE,
                 "models_loaded": list(MODEL_CACHE.keys()),
+                "ocr_ready": HAS_OCR,
             })
             return
         if self.path.startswith("/status/"):
@@ -906,6 +984,24 @@ class APIHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/clear-cache":
             self._send_json(200, {"ok": True, "freed_mb": clear_cache_and_tmp()})
+            return
+        if self.path == "/ocr":
+            if not HAS_OCR:
+                self._send_json(503, {"ok": False, "error": "Bản build này chưa có RapidOCR."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+                data = json.loads(raw)
+                res = _run_ocr_frame(
+                    data.get("image", ""),
+                    target_lang=data.get("target_lang", CONFIG.get("target_lang", "vi")),
+                    source_lang=data.get("source_lang", CONFIG.get("source_lang", "auto")),
+                    add_pinyin=bool(data.get("add_pinyin", True)),
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
             return
         if self.path == "/generate":
             length = int(self.headers.get("Content-Length", 0))

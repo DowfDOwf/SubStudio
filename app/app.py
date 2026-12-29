@@ -81,7 +81,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.5.9"
+APP_VERSION = "1.6.0"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -792,64 +792,57 @@ def _ts_to_ms(ts):
     return ((h * 3600) + (mi * 60) + s) * 1000 + ms
 
 
-def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, target_lang, bilingual, add_pinyin):
-    lang_map = {
-        "vi": "tiếng Việt tự nhiên",
-        "en": "English",
-        "zh-CN": "简体中文",
-        "zh": "tiếng Trung",
-        "ja": "tiếng Nhật",
-        "ko": "tiếng Hàn",
-        "auto": "ngôn ngữ gốc trong video",
-    }
-    src_desc = lang_map.get(source_lang, source_lang or "ngôn ngữ gốc")
-    dst_desc = lang_map.get(target_lang, target_lang or "tiếng Việt tự nhiên")
-
-    # Always let Python add Pinyin locally via pypinyin (33% fewer output tokens -> much faster & no timeout!)
-    vi_strict = ""
-    if target_lang == "vi":
-        vi_strict = (
-            "\n5. QUAN TRỌNG: Bản dịch BẮT BUỘC phải là tiếng Việt CÓ DẤU. "
-            "TUYỆT ĐỐI KHÔNG dịch sang tiếng Anh, KHÔNG chép lại phụ đề tiếng Anh có sẵn trên YouTube.\n"
-            "Ví dụ định dạng chuẩn:\n"
-            "1\n00:00:01,000 --> 00:00:03,500\n他家小杰和我孩子同岁。\n"
-            "Tiểu Kiệt nhà anh ấy bằng tuổi con tôi."
+def _fetch_youtube_duration_sec(url):
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
         )
-    if bilingual:
-        format_rule = (
-            "Mỗi block gồm ĐÚNG 2 dòng nội dung:\n"
-            f"- Dòng 1: câu gốc ({src_desc}).\n"
-            f"- Dòng 2: bản dịch {dst_desc} tự nhiên, giữ nhất quán tên riêng/thuật ngữ."
-        )
-    else:
-        format_rule = f"Mỗi block gồm 1 dòng bản dịch {dst_desc} tự nhiên."
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'"approxDurationMs":"(\d+)"', html)
+        if m:
+            return int(m.group(1)) // 1000
+        m2 = re.search(r'"lengthSeconds":"(\d+)"', html)
+        if m2:
+            return int(m2.group(1))
+    except Exception:
+        pass
+    return 0
 
-    prompt = (
-        "Hãy nghe toàn bộ lời thoại trong video YouTube này và tạo phụ đề định dạng chuẩn SRT (.srt).\n"
-        "Yêu cầu bắt buộc:\n"
-        "1. Chia câu ngắn gọn dễ đọc (mỗi câu khoảng 2–4 giây, không dồn câu quá dài).\n"
-        "2. Giữ timestamp chính xác định dạng HH:MM:SS,mmm --> HH:MM:SS,mmm và tăng dần liên tục (không quay ngược về 00:00:00).\n"
-        f"3. {format_rule}\n"
-        "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
-        + vi_strict
-    )
 
-    # Strip &t=... timestamp params so Gemini processes full video cleanly
-    clean_url = url
-    m_yt = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url or "")
-    if m_yt:
-        clean_url = f"https://www.youtube.com/watch?v={m_yt.group(1)}"
+def _ms_to_ts(ms):
+    ms = max(0, int(round(ms)))
+    h = ms // 3600000
+    ms %= 3600000
+    m = ms // 60000
+    ms %= 60000
+    s = ms // 1000
+    rem = ms % 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{rem:03d}"
 
-    sys_text = (
-        f"Bạn là chuyên gia làm phụ đề phim. Mọi dòng bản dịch PHẢI viết bằng {dst_desc}. "
-        + ("TUYỆT ĐỐI KHÔNG trả về tiếng Anh dù video YouTube có phụ đề hoặc tiêu đề tiếng Anh." if target_lang == "vi" else "")
-    ).strip()
+
+def _fmt_mmss(sec):
+    sec = max(0, int(sec))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def _call_gemini_srt_chunk(clean_url, api_key, candidates, sys_text, prompt, start_sec=None, end_sec=None):
+    file_part = {"fileData": {"fileUri": clean_url, "mimeType": "video/*"}}
+    if start_sec is not None and end_sec is not None:
+        file_part["videoMetadata"] = {
+            "startOffset": f"{int(start_sec)}s",
+            "endOffset": f"{int(end_sec)}s",
+        }
     payload = {
         "systemInstruction": {"parts": [{"text": sys_text}]},
         "contents": [
             {
                 "parts": [
-                    {"file_data": {"file_uri": clean_url}},
+                    file_part,
                     {"text": prompt},
                 ]
             }
@@ -858,15 +851,11 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     }
     body = json.dumps(payload).encode("utf-8")
 
-    # Auto fallback across active free-tier Gemini models if selected model returns 404
-    candidates = []
-    for m in [gemini_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]:
-        if m and m not in candidates:
-            candidates.append(m)
-
     data = None
     last_err = None
+    model_used = candidates[0]
     for idx, model_id in enumerate(candidates):
+        model_used = model_id
         if idx > 0:
             log_ui(f"[Gemini AI] Model trước không khả dụng, tự thử '{model_id}'...")
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
@@ -877,7 +866,7 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=420) as resp:
+            with urllib.request.urlopen(req, timeout=300) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as he:
@@ -900,66 +889,178 @@ def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, ta
     parts = (cands[0].get("content", {}).get("parts") or []) if cands else []
     raw_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
     srt_text = _normalize_gemini_srt(_strip_code_fences(raw_text))
-    cue_count = len(re.findall(r"\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}", srt_text))
-    if cue_count == 0:
-        preview = (raw_text or "").replace("\n", " ")[:220]
-        logging.warning("Gemini non-SRT reply (%s): %s", model_id, preview)
-        raise RuntimeError(f"Gemini không trả về định dạng SRT hợp lệ. Phản hồi: {preview or '(trống)'}")
 
-    # Parse blocks cleanly, re-index 1..N, check timestamp resets, and guard against English output when target_lang == "vi"
-    parsed_cues = []
-    ts_resets = 0
-    prev_start = -1
+    cues = []
     for block in re.split(r"\r?\n\r?\n", srt_text.strip()):
         lines = [l.rstrip() for l in block.splitlines() if l.strip()]
         ts_idx = next((i for i, l in enumerate(lines) if "-->" in l), -1)
         if ts_idx == -1 or ts_idx + 1 >= len(lines):
             continue
-        ts_line = lines[ts_idx].strip()
+        m_ts = re.match(
+            r"^(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})",
+            lines[ts_idx].strip(),
+        )
+        if not m_ts:
+            continue
+        st_ms = _ts_to_ms(m_ts.group(1))
+        ed_ms = _ts_to_ms(m_ts.group(2))
         txt_lines = [l.strip() for l in lines[ts_idx + 1:] if l.strip()]
-        m_start = re.match(r"^(\d{2}:\d{2}:\d{2},\d{3})\s*-->", ts_line)
-        if m_start:
-            st_ms = _ts_to_ms(m_start.group(1))
-            if st_ms is not None and prev_start >= 0 and st_ms + 5000 < prev_start:
-                ts_resets += 1
-            if st_ms is not None:
-                prev_start = st_ms
-        parsed_cues.append((ts_line, txt_lines))
+        if st_ms is None or ed_ms is None or not txt_lines:
+            continue
+        if ed_ms <= st_ms:
+            ed_ms = st_ms + 1500
+        cues.append((st_ms, ed_ms, txt_lines))
 
-    if parsed_cues:
-        cue_count = len(parsed_cues)
-        if ts_resets > 0:
-            log_ui(f"[Cảnh báo] Gemini bị lặp/nhảy lùi mốc thời gian ({ts_resets} lần) do video dài — nên kiểm tra đoạn cuối hoặc dùng Whisper.")
+    if not cues:
+        preview = (raw_text or "").replace("\n", " ")[:220]
+        logging.warning("Gemini non-SRT reply (%s): %s", model_used, preview)
+        raise RuntimeError(f"Gemini không trả về định dạng SRT hợp lệ. Phản hồi: {preview or '(trống)'}")
 
-        # Guard: if user asked for Vietnamese but Gemini output English (common on YouTube videos with English CC)
-        if target_lang == "vi":
-            trans_candidates = [
-                (tl[1] if (bilingual and len(tl) >= 2) else tl[0])
-                for _, tl in parsed_cues if tl
-            ]
-            if _is_mostly_non_vietnamese(trans_candidates):
-                log_ui("[Gemini AI] Phát hiện bản dịch lẫn tiếng Anh -> tự dịch lại sang Tiếng Việt...")
-                src_for_tr = source_lang if source_lang not in ("auto", "", None) else "auto"
-                if bilingual:
-                    src_lines = [tl[0] for _, tl in parsed_cues if tl]
-                    vi_lines = translate_batch(src_lines, target_lang="vi", source_lang=src_for_tr)
-                    for idx_c, ((ts_line, tl), vi_txt) in enumerate(zip(parsed_cues, vi_lines)):
-                        parsed_cues[idx_c] = (ts_line, [tl[0], vi_txt])
-                else:
-                    raw_lines = [tl[0] for _, tl in parsed_cues if tl]
-                    vi_lines = translate_batch(raw_lines, target_lang="vi", source_lang="auto")
-                    for idx_c, ((ts_line, _), vi_txt) in enumerate(zip(parsed_cues, vi_lines)):
-                        parsed_cues[idx_c] = (ts_line, [vi_txt])
+    # Auto-detect chunk-relative timestamps vs absolute timestamps
+    if start_sec and start_sec > 0:
+        first_ms = cues[0][0]
+        shift_ms = int(start_sec * 1000) if first_ms < (start_sec * 500) else 0
+        end_limit_ms = int((end_sec + 8) * 1000) if end_sec else None
+        fixed = []
+        for st_ms, ed_ms, txt_lines in cues:
+            ns, ne = st_ms + shift_ms, ed_ms + shift_ms
+            if end_limit_ms and ns > end_limit_ms:
+                continue
+            fixed.append((ns, ne, txt_lines))
+        if fixed:
+            cues = fixed
 
-        rebuilt = []
-        for num, (ts_line, txt_lines) in enumerate(parsed_cues, start=1):
-            if bilingual and add_pinyin and HAS_PINYIN and len(txt_lines) == 2:
-                py = to_pinyin_line(txt_lines[0])
-                if py:
-                    rebuilt.append("\n".join([str(num), ts_line, txt_lines[0], py, txt_lines[1]]))
-                    continue
-            rebuilt.append("\n".join([str(num), ts_line] + txt_lines))
-        srt_text = "\n\n".join(rebuilt)
+    return cues
+
+
+def gemini_generate_srt_from_youtube(url, api_key, gemini_model, source_lang, target_lang, bilingual, add_pinyin):
+    lang_map = {
+        "vi": "tiếng Việt tự nhiên",
+        "en": "English",
+        "zh-CN": "简体中文",
+        "zh": "tiếng Trung",
+        "ja": "tiếng Nhật",
+        "ko": "tiếng Hàn",
+        "auto": "ngôn ngữ gốc trong video",
+    }
+    src_desc = lang_map.get(source_lang, source_lang or "ngôn ngữ gốc")
+    dst_desc = lang_map.get(target_lang, target_lang or "tiếng Việt tự nhiên")
+
+    vi_strict = ""
+    if target_lang == "vi":
+        vi_strict = (
+            "\n5. QUAN TRỌNG: Bản dịch BẮT BUỘC phải là tiếng Việt CÓ DẤU. "
+            "TUYỆT ĐỐI KHÔNG dịch sang tiếng Anh, KHÔNG chép lại phụ đề tiếng Anh có sẵn trên YouTube.\n"
+            "Ví dụ định dạng chuẩn:\n"
+            "1\n00:00:01,000 --> 00:00:03,500\n他家小杰和我孩子同岁。\n"
+            "Tiểu Kiệt nhà anh ấy bằng tuổi con tôi."
+        )
+    if bilingual:
+        format_rule = (
+            "Mỗi block gồm ĐÚNG 2 dòng nội dung:\n"
+            f"- Dòng 1: câu gốc ({src_desc}).\n"
+            f"- Dòng 2: bản dịch {dst_desc} tự nhiên, giữ nhất quán tên riêng/thuật ngữ."
+        )
+    else:
+        format_rule = f"Mỗi block gồm 1 dòng bản dịch {dst_desc} tự nhiên."
+
+    prompt = (
+        "Hãy nghe toàn bộ lời thoại trong đoạn video YouTube này và tạo phụ đề định dạng chuẩn SRT (.srt).\n"
+        "Yêu cầu bắt buộc:\n"
+        "1. Chia câu ngắn gọn dễ đọc (mỗi câu khoảng 2–4 giây, không dồn câu quá dài).\n"
+        "2. Giữ timestamp chính xác định dạng HH:MM:SS,mmm --> HH:MM:SS,mmm và tăng dần liên tục.\n"
+        f"3. {format_rule}\n"
+        "4. CHỈ trả về nội dung file SRT thuần túy, KHÔNG giải thích, KHÔNG bọc trong markdown ```."
+        + vi_strict
+    )
+    sys_text = (
+        f"Bạn là chuyên gia làm phụ đề phim. Mọi dòng bản dịch PHẢI viết bằng {dst_desc}. "
+        + ("TUYỆT ĐỐI KHÔNG trả về tiếng Anh dù video YouTube có phụ đề hoặc tiêu đề tiếng Anh." if target_lang == "vi" else "")
+    ).strip()
+
+    # Strip &t=... timestamp params so Gemini processes full video cleanly
+    clean_url = url
+    m_yt = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url or "")
+    if m_yt:
+        clean_url = f"https://www.youtube.com/watch?v={m_yt.group(1)}"
+
+    candidates = []
+    for m in [gemini_model, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    # Auto-split long videos (> 12 min) into 10-min chunks so Gemini never truncates or resets timestamps!
+    duration_sec = _fetch_youtube_duration_sec(clean_url)
+    chunks = []
+    if duration_sec > 720:
+        chunk_len = 600  # 10 minutes per chunk
+        cur = 0
+        while cur < duration_sec and len(chunks) < 12:
+            nxt = min(duration_sec, cur + chunk_len)
+            if duration_sec - nxt < 45:
+                nxt = duration_sec
+            chunks.append((cur, nxt))
+            cur = nxt
+        log_ui(f"[Gemini AI] Video dài {_fmt_mmss(duration_sec)} -> tự chia thành {len(chunks)} đoạn (mỗi đoạn ~10 phút) để không mất phụ đề cuối.")
+    else:
+        chunks.append((None, None))
+
+    parsed_cues = []
+    for ci, (st_s, ed_s) in enumerate(chunks, start=1):
+        if st_s is not None and ed_s is not None:
+            log_ui(f"[Gemini AI] Đang xử lý đoạn {ci}/{len(chunks)} ({_fmt_mmss(st_s)} → {_fmt_mmss(ed_s)})...")
+        try:
+            chunk_cues = _call_gemini_srt_chunk(clean_url, api_key, candidates, sys_text, prompt, st_s, ed_s)
+            log_ui(f"[Gemini AI] Xong đoạn {ci}/{len(chunks)}: {len(chunk_cues)} câu.")
+            parsed_cues.extend(chunk_cues)
+        except Exception as exc:
+            if len(chunks) == 1:
+                raise
+            log_ui(f"[Gemini AI] Cảnh báo đoạn {ci}/{len(chunks)} lỗi ({exc}) -> bỏ qua tiếp tục ghép các đoạn còn lại.")
+
+    if not parsed_cues:
+        raise RuntimeError("Gemini không tạo được câu phụ đề nào.")
+
+    # Sort chronologically and drop near-duplicates on chunk seams
+    parsed_cues.sort(key=lambda c: c[0])
+    deduped = []
+    for st_ms, ed_ms, txt_lines in parsed_cues:
+        if deduped and abs(st_ms - deduped[-1][0]) < 1200 and txt_lines[0] == deduped[-1][2][0]:
+            continue
+        deduped.append((st_ms, ed_ms, txt_lines))
+    parsed_cues = deduped
+    cue_count = len(parsed_cues)
+
+    # Guard: if user asked for Vietnamese but Gemini output English (common on YouTube videos with English CC)
+    if target_lang == "vi":
+        trans_candidates = [
+            (tl[1] if (bilingual and len(tl) >= 2) else tl[0])
+            for _, _, tl in parsed_cues if tl
+        ]
+        if _is_mostly_non_vietnamese(trans_candidates):
+            log_ui("[Gemini AI] Phát hiện bản dịch lẫn tiếng Anh -> tự dịch lại sang Tiếng Việt...")
+            src_for_tr = source_lang if source_lang not in ("auto", "", None) else "auto"
+            if bilingual:
+                src_lines = [tl[0] for _, _, tl in parsed_cues if tl]
+                vi_lines = translate_batch(src_lines, target_lang="vi", source_lang=src_for_tr)
+                for idx_c, ((st_ms, ed_ms, tl), vi_txt) in enumerate(zip(parsed_cues, vi_lines)):
+                    parsed_cues[idx_c] = (st_ms, ed_ms, [tl[0], vi_txt])
+            else:
+                raw_lines = [tl[0] for _, _, tl in parsed_cues if tl]
+                vi_lines = translate_batch(raw_lines, target_lang="vi", source_lang="auto")
+                for idx_c, ((st_ms, ed_ms, _), vi_txt) in enumerate(zip(parsed_cues, vi_lines)):
+                    parsed_cues[idx_c] = (st_ms, ed_ms, [vi_txt])
+
+    rebuilt = []
+    for num, (st_ms, ed_ms, txt_lines) in enumerate(parsed_cues, start=1):
+        ts_line = f"{_ms_to_ts(st_ms)} --> {_ms_to_ts(ed_ms)}"
+        if bilingual and add_pinyin and HAS_PINYIN and len(txt_lines) == 2:
+            py = to_pinyin_line(txt_lines[0])
+            if py:
+                rebuilt.append("\n".join([str(num), ts_line, txt_lines[0], py, txt_lines[1]]))
+                continue
+        rebuilt.append("\n".join([str(num), ts_line] + txt_lines))
+    srt_text = "\n\n".join(rebuilt)
 
     title = _fetch_youtube_title_oembed(url)
     return srt_text.strip() + "\n", title, cue_count

@@ -14,7 +14,9 @@
   let toastTimer = null;
 
   let state = {
-    mode: "srt",            // "ai" | "auto" | "srt"
+    mode: "srt",
+    ocrEngine: "lite",
+    ocrOnDemand: false,            // "ai" | "auto" | "srt"
     enabled: true,
     hideNativeCC: true,
     displayMode: "all",     // "all" | "bilingual" | "vi_only" | "zh_only"
@@ -888,24 +890,34 @@
   }
 
   function computeLumaDiff(canvas) {
+    // Compare bright subtitle-pixel mask (luma >= 185) so background camera pans don't trigger OCR
+    const W = 48, H = 12;
     const tmp = document.createElement("canvas");
-    tmp.width = 32;
-    tmp.height = 8;
+    tmp.width = W;
+    tmp.height = H;
     const tctx = tmp.getContext("2d");
-    tctx.drawImage(canvas, 0, 0, 32, 8);
-    const data = tctx.getImageData(0, 0, 32, 8).data;
-    const cur = new Float32Array(32 * 8);
-    let diff = 999;
-    for (let i = 0; i < 32 * 8; i++) {
-      cur[i] = data[i * 4] * 0.299 + data[i * 4 + 1] * 0.587 + data[i * 4 + 2] * 0.114;
+    tctx.drawImage(canvas, 0, 0, W, H);
+    const data = tctx.getImageData(0, 0, W, H).data;
+    const cur = new Uint8Array(W * H);
+    let brightCount = 0;
+    for (let i = 0; i < W * H; i++) {
+      const y = data[i * 4] * 0.299 + data[i * 4 + 1] * 0.587 + data[i * 4 + 2] * 0.114;
+      if (y >= 185) {
+        cur[i] = 1;
+        brightCount++;
+      }
     }
-    if (ocrPrevLuma) {
-      let sum = 0;
-      for (let i = 0; i < cur.length; i++) sum += Math.abs(cur[i] - ocrPrevLuma[i]);
-      diff = sum / cur.length;
+    if (!ocrPrevLuma) {
+      ocrPrevLuma = cur;
+      return brightCount >= 3 ? 100 : 0;
+    }
+    let changed = 0;
+    for (let i = 0; i < cur.length; i++) {
+      if (cur[i] !== ocrPrevLuma[i]) changed++;
     }
     ocrPrevLuma = cur;
-    return diff;
+    // Percentage of changed bright pixels (0..100)
+    return (changed / cur.length) * 100;
   }
 
   function cropImageDataUrl(dataUrl, vr) {
@@ -919,29 +931,40 @@
         const w = Math.max(20, ocrRegion.w * vr.width * sxRatio);
         const h = Math.max(12, ocrRegion.h * vr.height * syRatio);
         const c = document.createElement("canvas");
-        c.width = Math.min(960, Math.round(w));
+        c.width = Math.min(640, Math.round(w));
         c.height = Math.round((c.width / w) * h);
         const ctx = c.getContext("2d");
         ctx.drawImage(img, x, y, w, h, 0, 0, c.width, c.height);
         const diff = computeLumaDiff(c);
-        resolve({ diff, jpeg: c.toDataURL("image/jpeg", 0.85) });
+        resolve({ diff, jpeg: c.toDataURL("image/jpeg", 0.72) });
       };
       img.onerror = () => resolve(null);
       img.src = dataUrl;
     });
   }
 
-  function pollOcrOnce() {
-    if (state.mode !== "ocr" || !state.enabled || ocrEditorEl || ocrBusy) return;
+  let ocrLastSentAt = 0;
+  function pollOcrOnce(force = false) {
+    if (!force && (state.mode !== "ocr" || !state.enabled || state.ocrOnDemand)) return;
+    if (ocrEditorEl || ocrBusy) return;
+    if (!force && document.hidden) return;
+    const eng = state.ocrEngine || "lite";
+    const cooldown = eng === "gemini" ? 1800 : 1100;
+    const now = Date.now();
+    if (!force && now - ocrLastSentAt < cooldown) return;
     const video = getActiveVideoForOcr();
     if (!video) return;
+    if (!force && (video.paused || video.ended)) return;
     const vr = video.getBoundingClientRect();
     ocrBusy = true;
     chrome.runtime.sendMessage({ type: "CAPTURE_VISIBLE_TAB" }, async (cap) => {
       try {
         if (!cap?.ok || !cap.dataUrl) return;
         const cropped = await cropImageDataUrl(cap.dataUrl, vr);
-        if (!cropped || cropped.diff < 6.5) return; // Skip unchanged frames
+        if (!cropped) return;
+        if (!force && cropped.diff < 2.2) return;
+        ocrLastSentAt = Date.now();
+        if (force) ocrLines = ["Đang đọc & dịch..."];
         chrome.runtime.sendMessage(
           {
             type: "OCR_FRAME",
@@ -950,12 +973,16 @@
               target_lang: state.targetLang || "vi",
               source_lang: "auto",
               add_pinyin: true,
+              ocr_mode: eng,
             },
           },
           (res) => {
-            if (!res?.ok) return;
+            if (!res?.ok) {
+              if (force) ocrLines = [res?.error || "Không thể OCR lúc này."];
+              return;
+            }
             if (!res.text) {
-              ocrLines = [];
+              ocrLines = force ? ["Không thấy chữ trong vùng quét."] : [];
               return;
             }
             const next = [res.text];
@@ -971,16 +998,16 @@
   }
 
   function syncOcrLoop() {
-    if (state.mode === "ocr" && state.enabled) {
+    if (state.mode === "ocr" && state.enabled && !state.ocrOnDemand) {
       if (!ocrTimer) {
         ocrPrevLuma = null;
-        ocrTimer = setInterval(pollOcrOnce, 450);
-        pollOcrOnce();
+        ocrTimer = setInterval(() => pollOcrOnce(false), 900);
+        pollOcrOnce(false);
       }
     } else if (ocrTimer) {
       clearInterval(ocrTimer);
       ocrTimer = null;
-      ocrLines = [];
+      if (state.mode !== "ocr") ocrLines = [];
       ocrPrevLuma = null;
     }
   }
@@ -1078,6 +1105,11 @@
       lastRenderKey = "";
       persistState();
       showToast(state.displayMode === "all" ? "Pinyin: Bật" : "Pinyin: Tắt");
+    } else if (k === "q") {
+      e.preventDefault();
+      state.mode = "ocr";
+      state.enabled = true;
+      pollOcrOnce(true);
     } else if (k === "h") {
       e.preventDefault();
       state.enabled = !state.enabled;
@@ -1190,6 +1222,14 @@
       syncOcrLoop();
       persistState();
       sendResponse({ ok: true, state });
+      return true;
+    }
+
+    if (msg.type === "TRIGGER_OCR_SHOT") {
+      state.mode = "ocr";
+      state.enabled = true;
+      pollOcrOnce(true);
+      sendResponse({ ok: true });
       return true;
     }
 

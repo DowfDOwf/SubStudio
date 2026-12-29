@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>SubStudio v1.5.0</title>
+  <title>SubStudio v1.5.2</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -241,7 +241,7 @@
 <body>
   <div class="header">
     <span class="brand">SubStudio</span>
-    <span class="badge">v1.5.0</span>
+    <span class="badge">v1.5.2</span>
   </div>
 
   <div class="server-bar">
@@ -316,13 +316,26 @@
 
   <div id="panelOcr" class="panel">
     <div class="card">
-      <div id="ocrStatusHint" class="hint" style="margin-bottom:8px;">
-        Quét phụ đề <b>cứng (hardsub)</b> ngay trên màn hình bằng <b>RapidOCR offline</b> qua app SubStudio. Khung mặc định đã đặt sẵn — bấm là chạy!
+      <div class="row" style="margin-bottom:7px;">
+        <label><span>Chế độ OCR</span></label>
+        <select id="ocrEngineSelect">
+          <option value="lite" selected>Siêu nhẹ (bỏ dò khung · CPU thấp)</option>
+          <option value="full">Chuẩn xác (dò khung đầy đủ)</option>
+          <option value="gemini">Gemini Vision (0% CPU · cần Key)</option>
+        </select>
       </div>
-      <div class="btn-row" style="margin-bottom:0;">
+      <label class="check-row" style="margin-bottom:8px;">
+        <input type="checkbox" id="ocrOnDemandCheck" />
+        <span>Chỉ dịch khi bấm phím <b>Q</b> (0% CPU nền)</span>
+      </label>
+      <div id="ocrStatusHint" class="hint" style="margin-bottom:8px;">
+        Khung mặc định đã đặt sẵn — bấm là chạy!
+      </div>
+      <div class="btn-row" style="margin-bottom:6px;">
         <button id="ocrToggleBtn" class="primary">Bắt đầu quét</button>
         <button id="ocrEditRegionBtn" class="secondary">Chỉnh vùng quét</button>
       </div>
+      <button id="ocrShotBtn" class="secondary" style="width:100%;">Dịch nhanh 1 câu (Q)</button>
     </div>
   </div>
 
@@ -386,6 +399,7 @@
       <span><span class="kbd">D</span> câu sau</span>
       <span><span class="kbd">P</span> Pinyin</span>
       <span><span class="kbd">H</span> ẩn/hiện</span>
+      <span><span class="kbd">Q</span> dịch OCR</span>
     </div>
   </div>
 

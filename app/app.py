@@ -44,7 +44,7 @@ except Exception:
     HAS_OCR = False
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.2"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -192,13 +192,90 @@ def get_ocr_engine():
         raise RuntimeError("Chưa cài đặt rapidocr-onnxruntime trong bản build này.")
     with OCR_LOCK:
         if OCR_ENGINE is None:
-            log_ui("[OCR] Đang nạp RapidOCR (offline)...")
-            OCR_ENGINE = RapidOCR()
-            log_ui("[OCR] RapidOCR đã sẵn sàng.")
+            log_ui("[OCR] Đang nạp RapidOCR chế độ nhẹ CPU (2 luồng, bỏ xoay góc)...")
+            try:
+                # Cap ONNX Runtime threads so Chrome & video playback stay smooth
+                OCR_ENGINE = RapidOCR(
+                    det_use_cls=False,
+                    intra_op_num_threads=2,
+                    inter_op_num_threads=1,
+                    det_limit_side_len=480,
+                )
+            except TypeError:
+                try:
+                    OCR_ENGINE = RapidOCR(
+                        intra_op_num_threads=2,
+                        inter_op_num_threads=1,
+                    )
+                except TypeError:
+                    OCR_ENGINE = RapidOCR()
+            log_ui("[OCR] RapidOCR (nhẹ CPU) đã sẵn sàng.")
         return OCR_ENGINE
 
 
-def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True):
+def _run_ocr_gemini(raw_b64, target_lang="vi", add_pinyin=True):
+    api_key = (CONFIG.get("gemini_api_key") or "").strip()
+    if not api_key:
+        raise RuntimeError("Chưa nhập Gemini API Key trong Cài đặt của app SubStudio.")
+    lang_label = "tiếng Việt tự nhiên" if target_lang == "vi" else ("English" if target_lang == "en" else target_lang)
+    prompt = (
+        "Đọc chính xác dòng phụ đề chữ Hán (hoặc ngôn ngữ gốc) trong ảnh và dịch sang "
+        f"{lang_label}. Trả về ĐÚNG 2 dòng:\n"
+        "Dòng 1: câu gốc trong ảnh\n"
+        f"Dòng 2: bản dịch {lang_label} (tuyệt đối không giải thích thêm).\n"
+        "Nếu ảnh không có phụ đề, trả về: EMPTY"
+    )
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"inline_data": {"mime_type": "image/jpeg", "data": raw_b64}},
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 120},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    selected = (CONFIG.get("gemini_model") or "gemini-3.5-flash-lite").strip()
+    candidates = []
+    for m in [selected, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    last_err = None
+    data = None
+    for model_id in candidates:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={urllib.parse.quote(api_key, safe='')}"
+        req = urllib.request.Request(endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as he:
+            last_err = RuntimeError(f"Gemini Vision HTTP {he.code}")
+            if he.code not in (404, 429, 500, 503):
+                raise last_err from he
+        except Exception as net_err:
+            last_err = RuntimeError(f"Gemini Vision lỗi: {net_err}")
+            continue
+
+    if data is None:
+        raise last_err or RuntimeError("Không gọi được Gemini Vision API.")
+
+    cands = data.get("candidates") or []
+    parts = (cands[0].get("content", {}).get("parts") or []) if cands else []
+    raw_txt = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+    if not raw_txt or raw_txt.upper() == "EMPTY":
+        return "", "", ""
+    lines = [l.strip() for l in raw_txt.splitlines() if l.strip()]
+    src_line = lines[0] if lines else ""
+    tr_line = lines[1] if len(lines) >= 2 else ""
+    py = to_pinyin_line(src_line) if (add_pinyin and HAS_PINYIN and re.search(r"[\u4e00-\u9fff]", src_line)) else ""
+    return src_line, py, tr_line
+
+
+def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="lite"):
     global LAST_AI_USED
     t0 = time.time()
     raw_b64 = (image_b64 or "").strip()
@@ -206,33 +283,65 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
         raw_b64 = raw_b64.split(",", 1)[1]
     if not raw_b64:
         return {"ok": True, "text": "", "pinyin": "", "translation": "", "ms": 0}
+
+    mode = (ocr_mode or "lite").strip().lower()
+    if mode == "gemini":
+        text, py, tr = _run_ocr_gemini(raw_b64, target_lang=target_lang or "vi", add_pinyin=add_pinyin)
+        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": "gemini", "ms": int((time.time() - t0) * 1000)}
+
+    if not HAS_OCR:
+        raise RuntimeError("Bản build này chưa có RapidOCR offline (hãy chọn Gemini Vision).")
+
     img_bytes = base64.b64decode(raw_b64)
     pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    max_w = 480 if mode == "lite" else 640
+    if pil_img.width > max_w:
+        new_h = max(24, int(pil_img.height * (max_w / pil_img.width)))
+        pil_img = pil_img.resize((max_w, new_h), Image.BILINEAR)
     arr = np.array(pil_img)
 
     engine = get_ocr_engine()
     LAST_AI_USED = time.time()
-    result, _ = engine(arr)
+
     lines = []
-    if result:
-        # Sort top-to-bottom, then left-to-right
-        ordered = sorted(result, key=lambda item: (item[0][0][1] // 12, item[0][0][0]))
-        for item in ordered:
-            txt = (item[1] or "").strip()
-            score = float(item[2] or 0)
-            if txt and score >= 0.55:
-                lines.append(txt)
+    if mode == "lite" and pil_img.height <= 95:
+        # Ultra-lightweight single-line mode: skip Detection & Angle Classifier (~60-70% less CPU)
+        try:
+            res_rec, _ = engine(arr, use_det=False, use_cls=False, use_rec=True)
+            if res_rec:
+                for item in res_rec:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        txt = str(item[0] or "").strip()
+                        score = float(item[1] or 0)
+                        if txt and score >= 0.50:
+                            lines.append(txt)
+        except Exception:
+            lines = []
+
+    if not lines:
+        # Full horizontal detection fallback (for tall/2-line subtitles or "full" mode)
+        try:
+            result, _ = engine(arr, use_det=True, use_cls=False, use_rec=True)
+        except TypeError:
+            result, _ = engine(arr)
+        if result:
+            ordered = sorted(result, key=lambda item: (item[0][0][1] // 12, item[0][0][0]))
+            for item in ordered:
+                txt = (item[1] or "").strip()
+                score = float(item[2] or 0)
+                if txt and score >= 0.55:
+                    lines.append(txt)
+
     text = " ".join(lines).strip()
-    # Filter obvious punctuation/UI noise
     if len(text) < 2 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", text):
         text = ""
     if not text:
-        return {"ok": True, "text": "", "pinyin": "", "translation": "", "ms": int((time.time() - t0) * 1000)}
+        return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": mode, "ms": int((time.time() - t0) * 1000)}
 
     cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"
     if cache_key in OCR_TR_CACHE:
         py, tr = OCR_TR_CACHE[cache_key]
-        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "ms": int((time.time() - t0) * 1000), "cached": True}
+        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": mode, "ms": int((time.time() - t0) * 1000), "cached": True}
 
     py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[\u4e00-\u9fff]", text)) else ""
     try:
@@ -242,7 +351,7 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
     if len(OCR_TR_CACHE) >= 500:
         OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
     OCR_TR_CACHE[cache_key] = (py, tr)
-    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "ms": int((time.time() - t0) * 1000)}
+    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": mode, "ms": int((time.time() - t0) * 1000)}
 
 
 def unload_models():
@@ -962,6 +1071,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 "compute_type": COMPUTE_TYPE,
                 "models_loaded": list(MODEL_CACHE.keys()),
                 "ocr_ready": HAS_OCR,
+                "gemini_ready": bool((CONFIG.get("gemini_api_key") or "").strip()),
             })
             return
         if self.path.startswith("/status/"):
@@ -986,18 +1096,20 @@ class APIHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "freed_mb": clear_cache_and_tmp()})
             return
         if self.path == "/ocr":
-            if not HAS_OCR:
-                self._send_json(503, {"ok": False, "error": "Bản build này chưa có RapidOCR."})
-                return
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 raw = self.rfile.read(length).decode("utf-8") if length else "{}"
                 data = json.loads(raw)
+                ocr_mode = (data.get("ocr_mode") or "lite").strip().lower()
+                if ocr_mode != "gemini" and not HAS_OCR:
+                    self._send_json(503, {"ok": False, "error": "Bản build này chưa có RapidOCR."})
+                    return
                 res = _run_ocr_frame(
                     data.get("image", ""),
                     target_lang=data.get("target_lang", CONFIG.get("target_lang", "vi")),
                     source_lang=data.get("source_lang", CONFIG.get("source_lang", "auto")),
                     add_pinyin=bool(data.get("add_pinyin", True)),
+                    ocr_mode=ocr_mode,
                 )
                 self._send_json(200, res)
             except Exception as exc:

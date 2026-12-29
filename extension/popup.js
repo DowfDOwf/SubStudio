@@ -40,6 +40,9 @@ const hideNativeCCCheck = document.getElementById("hideNativeCC");
 const ocrStatusHint = document.getElementById("ocrStatusHint");
 const ocrToggleBtn = document.getElementById("ocrToggleBtn");
 const ocrEditRegionBtn = document.getElementById("ocrEditRegionBtn");
+const ocrEngineSelect = document.getElementById("ocrEngineSelect");
+const ocrOnDemandCheck = document.getElementById("ocrOnDemandCheck");
+const ocrShotBtn = document.getElementById("ocrShotBtn");
 const toggleBtn = document.getElementById("toggleBtn");
 const displayModeBtn = document.getElementById("displayModeBtn");
 const autoPauseBtn = document.getElementById("autoPauseBtn");
@@ -60,6 +63,7 @@ const DISPLAY_LABELS = {
 
 let serverOnline = false;
 let serverOcrReady = false;
+let serverGeminiReady = false;
 let pollTimer = null;
 let currentPageUrl = "";
 
@@ -240,6 +244,7 @@ async function checkServer() {
       const data = await res.json();
       serverOnline = true;
       serverOcrReady = Boolean(data.ocr_ready);
+      serverGeminiReady = Boolean(data.gemini_ready);
       serverDot.classList.add("ok");
       const dev = (data.device || "cpu").toUpperCase();
       serverText.textContent = `App SubStudio sẵn sàng (${dev})`;
@@ -250,6 +255,7 @@ async function checkServer() {
   } catch (_e) {}
   serverOnline = false;
   serverOcrReady = false;
+  serverGeminiReady = false;
   serverDot.classList.remove("ok");
   updateOcrUI();
   serverText.textContent = "Chưa mở app SubStudio trên máy tính";
@@ -468,41 +474,86 @@ init();
 
 function updateOcrUI() {
   if (!ocrToggleBtn || !ocrStatusHint) return;
+  const eng = currentState.ocrEngine || "lite";
+  const onDemand = Boolean(currentState.ocrOnDemand);
+  if (ocrEngineSelect) ocrEngineSelect.value = eng;
+  if (ocrOnDemandCheck) ocrOnDemandCheck.checked = onDemand;
+
   const isOcrActive = currentState.mode === "ocr" && currentState.enabled;
   if (!serverOnline) {
-    ocrStatusHint.innerHTML = 'Hãy mở <b>app SubStudio</b> trên máy tính để bật quét sub cứng nhanh.';
+    ocrStatusHint.innerHTML = 'Hãy mở <b>app SubStudio</b> trên máy tính để bật quét sub cứng.';
     ocrToggleBtn.textContent = "Chưa mở App";
     ocrToggleBtn.disabled = true;
+    if (ocrShotBtn) ocrShotBtn.disabled = true;
     return;
   }
-  if (!serverOcrReady) {
-    ocrStatusHint.innerHTML = 'Cần cập nhật <b>app SubStudio lên v1.5.0</b> để dùng Quét Sub Cứng (cổng 8765 vẫn tương thích cho AI/Auto CC).';
-    ocrToggleBtn.textContent = "Cần bản v1.5.0";
+  if (eng === "gemini" && !serverGeminiReady) {
+    ocrStatusHint.innerHTML = 'Chưa có <b>Gemini API Key</b> trong Cài đặt app SubStudio.';
+    ocrToggleBtn.textContent = "Thiếu API Key";
     ocrToggleBtn.disabled = true;
+    if (ocrShotBtn) ocrShotBtn.disabled = true;
+    return;
+  }
+  if (eng !== "gemini" && !serverOcrReady) {
+    ocrStatusHint.innerHTML = 'Cần cập nhật <b>app SubStudio lên v1.5.2</b> để dùng RapidOCR offline.';
+    ocrToggleBtn.textContent = "Cần bản v1.5.2";
+    ocrToggleBtn.disabled = true;
+    if (ocrShotBtn) ocrShotBtn.disabled = true;
     return;
   }
   ocrToggleBtn.disabled = false;
+  if (ocrShotBtn) ocrShotBtn.disabled = false;
   if (isOcrActive) {
-    ocrStatusHint.innerHTML = 'Đang quét phụ đề cứng bằng <b>RapidOCR offline</b>. Nếu chữ lệch khung, bấm <b>Chỉnh vùng quét</b>.';
+    const label = eng === "gemini" ? "Gemini Vision (0% CPU)" : (eng === "lite" ? "Siêu nhẹ (bỏ dò khung)" : "Chuẩn xác (full)");
+    ocrStatusHint.innerHTML = onDemand
+      ? `Chế độ <b>${label}</b> đang chờ — bấm phím <b>Q</b> để dịch câu hiện tại (0% CPU nền).`
+      : `Đang quét bằng <b>${label}</b>. Nếu lệch khung, bấm <b>Chỉnh vùng quét</b>.`;
     ocrToggleBtn.textContent = "Dừng quét";
     ocrToggleBtn.className = "danger";
   } else {
-    ocrStatusHint.innerHTML = 'Sẵn sàng quét sub cứng (<b>RapidOCR offline</b>). Khung mặc định đã đặt sẵn — bấm là chạy!';
+    ocrStatusHint.innerHTML = onDemand
+      ? 'Đang bật chế độ <b>chỉ dịch khi bấm Q</b> — xem mượt 0% CPU.'
+      : 'Sẵn sàng quét sub cứng. Khung mặc định đã đặt sẵn — bấm là chạy!';
     ocrToggleBtn.textContent = "Bắt đầu quét";
     ocrToggleBtn.className = "primary";
   }
 }
 
+ocrEngineSelect?.addEventListener("change", async () => {
+  await pushState({ ocrEngine: ocrEngineSelect.value });
+  updateOcrUI();
+});
+
+ocrOnDemandCheck?.addEventListener("change", async () => {
+  await pushState({ ocrOnDemand: ocrOnDemandCheck.checked });
+  updateOcrUI();
+});
+
 ocrToggleBtn?.addEventListener("click", async () => {
   const nextOn = !(currentState.mode === "ocr" && currentState.enabled);
   if (nextOn) {
-    await pushState({ mode: "ocr", enabled: true });
-    setStatus("Đang bật Quét Sub Cứng (OCR)...");
+    await pushState({
+      mode: "ocr",
+      enabled: true,
+      ocrEngine: ocrEngineSelect?.value || "lite",
+      ocrOnDemand: Boolean(ocrOnDemandCheck?.checked),
+    });
+    setStatus("Đã bật chế độ Quét Sub Cứng (OCR).");
   } else {
     await pushState({ mode: "auto" });
     setStatus("Đã dừng Quét Sub Cứng.");
   }
   updateOcrUI();
+});
+
+ocrShotBtn?.addEventListener("click", async () => {
+  await pushState({
+    mode: "ocr",
+    enabled: true,
+    ocrEngine: ocrEngineSelect?.value || "lite",
+  });
+  await sendToActiveTab({ type: "TRIGGER_OCR_SHOT" });
+  window.close();
 });
 
 ocrEditRegionBtn?.addEventListener("click", async () => {

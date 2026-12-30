@@ -1,6 +1,7 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as cf_wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
+import difflib
 import gc
 import io
 import hashlib
@@ -82,7 +83,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -316,29 +317,29 @@ def _run_ocr_gemini(raw_b64, target_lang="vi", add_pinyin=True):
 
 
 _TR_LOCAL = threading.local()
-_TR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="substudio_tr")
+_TR_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="substudio_tr")
 _WINOCR_WORKER_LOCK = threading.Lock()
 _WINOCR_LOOP = None
 _WINOCR_THREAD = None
 _WINOCR_ENGINE_CACHE = {}
 
 
-def _get_tr_conn():
-    conn = getattr(_TR_LOCAL, "gconn", None)
+def _get_host_conn(host, attr_name):
+    conn = getattr(_TR_LOCAL, attr_name, None)
     if conn is None:
-        conn = http.client.HTTPSConnection("translate.googleapis.com", timeout=2.5)
-        _TR_LOCAL.gconn = conn
+        conn = http.client.HTTPSConnection(host, timeout=1.4)
+        setattr(_TR_LOCAL, attr_name, conn)
     return conn
 
 
-def _reset_tr_conn():
-    conn = getattr(_TR_LOCAL, "gconn", None)
+def _reset_host_conn(attr_name):
+    conn = getattr(_TR_LOCAL, attr_name, None)
     if conn is not None:
         try:
             conn.close()
         except Exception:
             pass
-        _TR_LOCAL.gconn = None
+        setattr(_TR_LOCAL, attr_name, None)
 
 
 def _translate_google_client(text, target_lang="vi", source_lang="auto", client="gtx"):
@@ -351,52 +352,126 @@ def _translate_google_client(text, target_lang="vi", source_lang="auto", client=
     })
     path = f"/translate_a/single?{params}"
     headers = {"User-Agent": "Mozilla/5.0", "Connection": "keep-alive"}
+    attr = f"gconn_{client}"
     for attempt in range(2):
         try:
-            conn = _get_tr_conn()
+            conn = _get_host_conn("translate.googleapis.com", attr)
             conn.request("GET", path, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
             if resp.status != 200:
-                _reset_tr_conn()
+                _reset_host_conn(attr)
                 continue
             data = json.loads(raw.decode("utf-8"))
             if isinstance(data, list) and data and isinstance(data[0], list):
                 return "".join(item[0] for item in data[0] if item and item[0]).strip()
             return ""
         except Exception:
-            _reset_tr_conn()
+            _reset_host_conn(attr)
             if attempt == 1:
                 raise
     return ""
+
+
+def _translate_clients5(text, target_lang="vi", source_lang="auto"):
+    params = urllib.parse.urlencode({
+        "client": "dict-chrome-ex",
+        "sl": source_lang,
+        "tl": target_lang,
+        "q": text,
+    })
+    path = f"/translate_a/t?{params}"
+    headers = {"User-Agent": "Mozilla/5.0", "Connection": "keep-alive"}
+    attr = "c5conn"
+    for attempt in range(2):
+        try:
+            conn = _get_host_conn("clients5.google.com", attr)
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                _reset_host_conn(attr)
+                continue
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, list) and data:
+                first = data[0]
+                if isinstance(first, str):
+                    return first.strip()
+                if isinstance(first, list) and first and isinstance(first[0], str):
+                    return first[0].strip()
+            return ""
+        except Exception:
+            _reset_host_conn(attr)
+            if attempt == 1:
+                raise
+    return ""
+
+
+def _extract_clean_ocr_zh(text, source_lang="auto"):
+    """For bilingual hardcoded subs (English + Chinese), strip broken English OCR noise
+    so Google Translate gets clean Chinese (faster, accurate, fewer flickering re-translates)."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    sl = (source_lang or "auto").lower()
+    if sl not in ("auto", "zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant"):
+        return raw
+    cjk_chars = re.findall(r"[一-鿿]", raw)
+    if len(cjk_chars) < 2:
+        return raw
+    # Keep CJK characters + Chinese/basic sentence punctuation + digits between CJK
+    cleaned = re.sub(r"[A-Za-z]+(?:'[A-Za-z]+)?", " ", raw)
+    cleaned = re.sub(r"[^0-9一-鿿，。！？；：、“”‘’（）《》·…—,.!?;:\-\s]", "", cleaned)
+    cleaned = re.sub(r"\s+", "", cleaned)
+    # Trim leading stray punctuation or single OCR artifact digits at edges
+    cleaned = re.sub(r"^[,.;:!?、，。；：！？\-]+", "", cleaned).strip()
+    # If stripped too aggressively, keep original
+    if len(re.findall(r"[一-鿿]", cleaned)) < 2:
+        return raw
+    return cleaned
+
+
+def _is_similar_ocr(a, b):
+    a = (a or "").strip()
+    b = (b or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) <= 1 and min(len(a), len(b)) >= 4:
+        return difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+    return False
 
 
 def translate_fast(text, target_lang="vi", source_lang="auto"):
     clean = (text or "").strip()
     if not clean:
         return ""
-    futs = [
-        _TR_POOL.submit(_translate_google_client, clean, target_lang, source_lang, "gtx"),
-        _TR_POOL.submit(_translate_google_client, clean, target_lang, source_lang, "dict-chrome-ex"),
-    ]
-    done, _ = cf_wait(futs, timeout=2.4, return_when=FIRST_COMPLETED)
-    for fut in done:
-        try:
-            res = fut.result()
-            if res:
-                return res
-        except Exception:
-            pass
-    remaining = [f for f in futs if f not in done]
-    for fut in remaining:
-        try:
-            res = fut.result(timeout=1.2)
-            if res:
-                return res
-        except Exception:
-            pass
-    return translate_single(clean, target_lang=target_lang, source_lang=source_lang)
+    # Explicit sl=zh-CN skips Google's auto-detection step (~30-80ms faster)
+    sl = source_lang or "auto"
+    if sl == "auto" and re.search(r"[一-鿿]", clean):
+        sl = "zh-CN"
 
+    futs = [
+        _TR_POOL.submit(_translate_clients5, clean, target_lang, sl),
+        _TR_POOL.submit(_translate_google_client, clean, target_lang, sl, "gtx"),
+        _TR_POOL.submit(_translate_google_client, clean, target_lang, sl, "dict-chrome-ex"),
+    ]
+    try:
+        for fut in as_completed(futs, timeout=1.35):
+            try:
+                res = fut.result()
+                if res:
+                    return res
+            except Exception:
+                continue
+    except Exception:
+        pass
+    # Quick single retry only if all 3 hedged calls stalled/failed
+    try:
+        return _translate_clients5(clean, target_lang, sl) or ""
+    except Exception:
+        return ""
 
 def _ensure_winocr_loop():
     global _WINOCR_LOOP, _WINOCR_THREAD
@@ -550,13 +625,14 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
 
     ocr_ms = int((time.time() - t_ocr_start) * 1000)
 
+    text = _extract_clean_ocr_zh(text, source_lang=source_lang)
     if len(text) < 2 and not re.search(r"[一-鿿A-Za-z0-9]", text):
         text = ""
     if not text:
         return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms}
 
-    # Fast short-circuit if subtitle hasn't changed on screen
-    if prev_text and text == prev_text.strip():
+    # Fast short-circuit if subtitle hasn't meaningfully changed on screen
+    if prev_text and _is_similar_ocr(text, prev_text):
         return {"ok": True, "text": text, "same": True, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms}
 
     cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"

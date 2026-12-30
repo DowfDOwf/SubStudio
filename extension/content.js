@@ -1004,7 +1004,7 @@
         ocrBusy = false;
       }
     };
-    const guardTimer = setTimeout(release, 3500);
+    const guardTimer = setTimeout(release, 2200);
     chrome.runtime.sendMessage(
       {
         type: "OCR_FRAME",

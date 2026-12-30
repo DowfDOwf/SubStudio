@@ -992,9 +992,13 @@
     });
   }
 
+  let ocrUnchangedTicks = 0;
+  let ocrDisplayedText = "";
+
   function sendOcrJpeg(jpeg, eng, force) {
     const reqId = ++ocrReqSeq;
-    const prevText = (!force && ocrLines.length && ocrLines[0] !== "Đang đọc & dịch...") ? ocrLines[0] : "";
+    const prevText = (!force && ocrDisplayedText) ? ocrDisplayedText : "";
+    const useTwoPhase = (eng === "winocr" || eng === "lite" || eng === "full");
     ocrLastSentAt = Date.now();
     if (force) ocrLines = ["Đang đọc & dịch..."];
     let released = false;
@@ -1015,6 +1019,7 @@
           add_pinyin: true,
           ocr_mode: eng,
           prev_text: prevText,
+          ocr_only: useTwoPhase,
         },
       },
       (res) => {
@@ -1027,14 +1032,41 @@
         }
         if (res.same) return;
         if (!res.text) {
+          ocrDisplayedText = "";
           ocrLines = force ? ["Không thấy chữ trong vùng quét."] : [];
           return;
         }
-        if (ocrLines.length && ocrLines[0] === res.text) return;
+        ocrDisplayedText = res.text;
+        // Phase 1: Render Hán + Pinyin immediately (~20-35ms), plus cached translation if already available
         const next = [res.text];
         if (res.pinyin) next.push(res.pinyin);
         if (res.translation) next.push(res.translation);
         ocrLines = next;
+
+        // Phase 2: Fetch translation asynchronously without blocking OCR scanning
+        if (res.pending_tr && !res.translation) {
+          const textKey = res.text;
+          const pyVal = res.pinyin || "";
+          chrome.runtime.sendMessage(
+            {
+              type: "OCR_TRANSLATE",
+              payload: {
+                text: textKey,
+                target_lang: state.targetLang || "vi",
+                source_lang: "auto",
+                add_pinyin: true,
+              },
+            },
+            (trRes) => {
+              if (trRes?.ok && trRes.translation && ocrDisplayedText === textKey) {
+                const updated = [textKey];
+                if (pyVal) updated.push(pyVal);
+                updated.push(trRes.translation);
+                ocrLines = updated;
+              }
+            }
+          );
+        }
       }
     );
   }
@@ -1045,9 +1077,10 @@
     if (ocrEditorEl || ocrBusy) return;
     if (!force && document.hidden) return;
     const eng = state.ocrEngine || "winocr";
-    const cooldown = eng === "gemini" ? 1800 : (eng === "winocr" ? 100 : 500);
+    // Adaptive polling: 100ms when subtitle is active/changing, relax to 200ms after >1s unchanged
+    const baseCd = eng === "gemini" ? 1800 : (eng === "winocr" ? (ocrUnchangedTicks > 10 ? 200 : 100) : 500);
     const now = Date.now();
-    if (!force && now - ocrLastSentAt < cooldown) return;
+    if (!force && now - ocrLastSentAt < baseCd) return;
     const video = getActiveVideoForOcr();
     if (!video) return;
     if (!force && (video.paused || video.ended)) return;
@@ -1055,7 +1088,11 @@
     // Fast path: direct <video> canvas crop (~1ms, zero full-screen screenshot IPC)
     const direct = cropDirectFromVideo(video, force);
     if (direct !== null) {
-      if (!force && (!direct.jpeg || direct.diff < 1.2)) return;
+      if (!force && (!direct.jpeg || direct.diff < 1.2)) {
+        ocrUnchangedTicks = Math.min(50, ocrUnchangedTicks + 1);
+        return;
+      }
+      ocrUnchangedTicks = 0;
       if (direct.jpeg) {
         ocrBusy = true;
         sendOcrJpeg(direct.jpeg, eng, force);
@@ -1073,9 +1110,11 @@
       }
       const cropped = await cropImageDataUrl(cap.dataUrl, vr, force);
       if (!cropped || (!force && (!cropped.jpeg || cropped.diff < 1.2)) || !cropped.jpeg) {
+        ocrUnchangedTicks = Math.min(50, ocrUnchangedTicks + 1);
         ocrBusy = false;
         return;
       }
+      ocrUnchangedTicks = 0;
       sendOcrJpeg(cropped.jpeg, eng, force);
     });
   }

@@ -95,6 +95,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg?.type === "OCR_TRANSLATE") {
+    fetch("http://127.0.0.1:8765/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(msg.payload || {}),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          sendResponse({ ok: false, status: res.status, error: data.error || `HTTP ${res.status}` });
+        } else {
+          sendResponse(data);
+        }
+      })
+      .catch((err) => sendResponse({ ok: false, offline: true, error: String(err) }));
+    return true;
+  }
+
   if (msg?.type === "OCR_FRAME") {
     fetch("http://127.0.0.1:8765/ocr", {
       method: "POST",

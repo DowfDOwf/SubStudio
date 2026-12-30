@@ -83,7 +83,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.6.3"
+APP_VERSION = "1.6.4"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -171,7 +171,63 @@ MODEL_CACHE = {}
 MODEL_LOCK = threading.Lock()
 OCR_ENGINE = None
 OCR_LOCK = threading.Lock()
+TR_CACHE_PATH = os.path.join(DATA_DIR, "tr_cache.json")
+TR_CACHE_MAX = 15000
+TR_CACHE_LOCK = threading.Lock()
+_TR_CACHE_DIRTY = 0
+_TR_CACHE_LAST_SAVE = 0.0
 OCR_TR_CACHE = {}
+
+
+def _load_tr_cache():
+    if os.path.isfile(TR_CACHE_PATH):
+        try:
+            with open(TR_CACHE_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                with TR_CACHE_LOCK:
+                    for k, v in data.items():
+                        if isinstance(v, list) and len(v) == 2:
+                            OCR_TR_CACHE[str(k)] = (str(v[0]), str(v[1]))
+        except Exception as exc:
+            logging.warning("Failed to load tr_cache: %s", exc)
+
+
+def _save_tr_cache_if_needed(force=False):
+    global _TR_CACHE_DIRTY, _TR_CACHE_LAST_SAVE
+    now = time.time()
+    if not force and (_TR_CACHE_DIRTY == 0 or (_TR_CACHE_DIRTY < 8 and now - _TR_CACHE_LAST_SAVE < 8.0)):
+        return
+    with TR_CACHE_LOCK:
+        snap = dict(OCR_TR_CACHE)
+        _TR_CACHE_DIRTY = 0
+        _TR_CACHE_LAST_SAVE = now
+    def _writer():
+        try:
+            tmp_p = TR_CACHE_PATH + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False)
+            os.replace(tmp_p, TR_CACHE_PATH)
+        except Exception as exc:
+            logging.warning("Failed to save tr_cache: %s", exc)
+    threading.Thread(target=_writer, daemon=True, name="substudio_cache_save").start()
+
+
+def _put_tr_cache(key, py, tr):
+    global _TR_CACHE_DIRTY
+    if not tr:
+        return
+    with TR_CACHE_LOCK:
+        if key in OCR_TR_CACHE:
+            OCR_TR_CACHE.pop(key, None)
+        elif len(OCR_TR_CACHE) >= TR_CACHE_MAX:
+            OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
+        OCR_TR_CACHE[key] = (py, tr)
+        _TR_CACHE_DIRTY += 1
+    _save_tr_cache_if_needed(force=False)
+
+
+_load_tr_cache()
 LAST_AI_USED = 0.0
 UI_QUEUE = queue.Queue()
 
@@ -467,11 +523,8 @@ def translate_fast(text, target_lang="vi", source_lang="auto"):
                 continue
     except Exception:
         pass
-    # Quick single retry only if all 3 hedged calls stalled/failed
-    try:
-        return _translate_clients5(clean, target_lang, sl) or ""
-    except Exception:
-        return ""
+    # v1.6.4: No sequential retry to prevent ~3s stalls on fast dialogue
+    return ""
 
 def _ensure_winocr_loop():
     global _WINOCR_LOOP, _WINOCR_THREAD
@@ -550,7 +603,7 @@ def _run_ocr_winocr(pil_img):
         return None
 
 
-def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="winocr", prev_text=""):
+def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="winocr", prev_text="", ocr_only=False):
     global LAST_AI_USED
     t0 = time.time()
     raw_b64 = (image_b64 or "").strip()
@@ -626,8 +679,12 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
     ocr_ms = int((time.time() - t_ocr_start) * 1000)
 
     text = _extract_clean_ocr_zh(text, source_lang=source_lang)
-    if len(text) < 2 and not re.search(r"[一-鿿A-Za-z0-9]", text):
-        text = ""
+    # v1.6.4: Strict junk filter — drop fragments like "19 』" unless >=2 CJK chars or a real >=3-letter word
+    cjk_n = len(re.findall(r"[一-鿿]", text))
+    sl_l = (source_lang or "auto").lower()
+    if cjk_n < 2:
+        if sl_l in ("zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant") or not re.search(r"[A-Za-z]{3,}", text):
+            text = ""
     if not text:
         return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms}
 
@@ -636,21 +693,28 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
         return {"ok": True, "text": text, "same": True, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms}
 
     cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"
-    if cache_key in OCR_TR_CACHE:
-        py, tr = OCR_TR_CACHE[cache_key]
-        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms, "tr_ms": 0, "cached": True}
+    with TR_CACHE_LOCK:
+        hit = OCR_TR_CACHE.get(cache_key)
+    if hit:
+        py, tr = hit
+        ms_val = int((time.time() - t0) * 1000)
+        log_ui(f"[OCR:{used_mode}] {ms_val}ms (ocr:{ocr_ms}ms cache) | {text[:40]}")
+        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": ms_val, "ocr_ms": ocr_ms, "tr_ms": 0, "cached": True}
+
+    py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and cjk_n > 0) else ""
+    if ocr_only:
+        ms_val = int((time.time() - t0) * 1000)
+        return {"ok": True, "text": text, "pinyin": py, "translation": "", "pending_tr": True, "mode": used_mode, "ms": ms_val, "ocr_ms": ocr_ms}
 
     t_tr_start = time.time()
-    py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[一-鿿]", text)) else ""
     try:
         tr = translate_fast(text, target_lang=target_lang or "vi", source_lang=source_lang or "auto")
     except Exception:
         tr = ""
     tr_ms = int((time.time() - t_tr_start) * 1000)
 
-    if len(OCR_TR_CACHE) >= 500:
-        OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
-    OCR_TR_CACHE[cache_key] = (py, tr)
+    if tr:
+        _put_tr_cache(cache_key, py, tr)
     ms_val = int((time.time() - t0) * 1000)
     log_ui(f"[OCR:{used_mode}] {ms_val}ms (ocr:{ocr_ms}ms tr:{tr_ms}ms) | {text[:40]}")
     return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": ms_val, "ocr_ms": ocr_ms, "tr_ms": tr_ms}
@@ -1518,6 +1582,36 @@ class APIHandler(BaseHTTPRequestHandler):
         if self.path == "/clear-cache":
             self._send_json(200, {"ok": True, "freed_mb": clear_cache_and_tmp()})
             return
+        if self.path == "/translate":
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+                data = json.loads(raw)
+                text = (data.get("text") or "").strip()
+                target_lang = data.get("target_lang", CONFIG.get("target_lang", "vi"))
+                source_lang = data.get("source_lang", CONFIG.get("source_lang", "auto"))
+                add_pinyin = bool(data.get("add_pinyin", True))
+                if not text:
+                    self._send_json(200, {"ok": True, "text": "", "translation": "", "tr_ms": 0})
+                    return
+                cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"
+                with TR_CACHE_LOCK:
+                    hit = OCR_TR_CACHE.get(cache_key)
+                if hit:
+                    py, tr = hit
+                    self._send_json(200, {"ok": True, "text": text, "pinyin": py, "translation": tr, "tr_ms": 0, "cached": True})
+                    return
+                t_tr0 = time.time()
+                tr = translate_fast(text, target_lang=target_lang or "vi", source_lang=source_lang or "auto")
+                tr_ms = int((time.time() - t_tr0) * 1000)
+                py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[一-鿿]", text)) else ""
+                if tr:
+                    _put_tr_cache(cache_key, py, tr)
+                log_ui(f"[TR] {tr_ms}ms | {text[:40]}")
+                self._send_json(200, {"ok": True, "text": text, "pinyin": py, "translation": tr, "tr_ms": tr_ms})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
         if self.path == "/ocr":
             try:
                 length = int(self.headers.get("Content-Length", 0))
@@ -1537,6 +1631,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     add_pinyin=bool(data.get("add_pinyin", True)),
                     ocr_mode=ocr_mode,
                     prev_text=str(data.get("prev_text") or ""),
+                    ocr_only=bool(data.get("ocr_only", False)),
                 )
                 self._send_json(200, res)
             except Exception as exc:

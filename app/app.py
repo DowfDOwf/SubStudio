@@ -4,6 +4,7 @@ import base64
 import gc
 import io
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -81,7 +82,7 @@ def _detect_winocr_zh_lang():
 WINOCR_ZH_READY = bool(_detect_winocr_zh_lang())
 
 APP_NAME = "SubStudio"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -314,6 +315,32 @@ def _run_ocr_gemini(raw_b64, target_lang="vi", add_pinyin=True):
 
 
 
+_TR_LOCAL = threading.local()
+_TR_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="substudio_tr")
+_WINOCR_WORKER_LOCK = threading.Lock()
+_WINOCR_LOOP = None
+_WINOCR_THREAD = None
+_WINOCR_ENGINE_CACHE = {}
+
+
+def _get_tr_conn():
+    conn = getattr(_TR_LOCAL, "gconn", None)
+    if conn is None:
+        conn = http.client.HTTPSConnection("translate.googleapis.com", timeout=2.5)
+        _TR_LOCAL.gconn = conn
+    return conn
+
+
+def _reset_tr_conn():
+    conn = getattr(_TR_LOCAL, "gconn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _TR_LOCAL.gconn = None
+
+
 def _translate_google_client(text, target_lang="vi", source_lang="auto", client="gtx"):
     params = urllib.parse.urlencode({
         "client": client,
@@ -322,12 +349,25 @@ def _translate_google_client(text, target_lang="vi", source_lang="auto", client=
         "dt": "t",
         "q": text,
     })
-    url = f"https://translate.googleapis.com/translate_a/single?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=2.5) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if isinstance(data, list) and data and isinstance(data[0], list):
-        return "".join(item[0] for item in data[0] if item and item[0]).strip()
+    path = f"/translate_a/single?{params}"
+    headers = {"User-Agent": "Mozilla/5.0", "Connection": "keep-alive"}
+    for attempt in range(2):
+        try:
+            conn = _get_tr_conn()
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                _reset_tr_conn()
+                continue
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                return "".join(item[0] for item in data[0] if item and item[0]).strip()
+            return ""
+        except Exception:
+            _reset_tr_conn()
+            if attempt == 1:
+                raise
     return ""
 
 
@@ -335,32 +375,74 @@ def translate_fast(text, target_lang="vi", source_lang="auto"):
     clean = (text or "").strip()
     if not clean:
         return ""
-    pool = ThreadPoolExecutor(max_workers=2)
-    try:
-        futs = [
-            pool.submit(_translate_google_client, clean, target_lang, source_lang, "gtx"),
-            pool.submit(_translate_google_client, clean, target_lang, source_lang, "dict-chrome-ex"),
-        ]
-        done, _ = cf_wait(futs, timeout=2.8, return_when=FIRST_COMPLETED)
-        for fut in done:
-            try:
-                res = fut.result()
-                if res:
-                    return res
-            except Exception:
-                pass
-        # Check remaining future briefly if first failed/empty
-        remaining = [f for f in futs if f not in done]
-        for fut in remaining:
-            try:
-                res = fut.result(timeout=1.5)
-                if res:
-                    return res
-            except Exception:
-                pass
-    finally:
-        pool.shutdown(wait=False)
+    futs = [
+        _TR_POOL.submit(_translate_google_client, clean, target_lang, source_lang, "gtx"),
+        _TR_POOL.submit(_translate_google_client, clean, target_lang, source_lang, "dict-chrome-ex"),
+    ]
+    done, _ = cf_wait(futs, timeout=2.4, return_when=FIRST_COMPLETED)
+    for fut in done:
+        try:
+            res = fut.result()
+            if res:
+                return res
+        except Exception:
+            pass
+    remaining = [f for f in futs if f not in done]
+    for fut in remaining:
+        try:
+            res = fut.result(timeout=1.2)
+            if res:
+                return res
+        except Exception:
+            pass
     return translate_single(clean, target_lang=target_lang, source_lang=source_lang)
+
+
+def _ensure_winocr_loop():
+    global _WINOCR_LOOP, _WINOCR_THREAD
+    with _WINOCR_WORKER_LOCK:
+        if _WINOCR_LOOP is not None and _WINOCR_THREAD is not None and _WINOCR_THREAD.is_alive():
+            return _WINOCR_LOOP
+        ready = threading.Event()
+        def _runner():
+            global _WINOCR_LOOP
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            _WINOCR_LOOP = loop
+            ready.set()
+            loop.run_forever()
+        _WINOCR_THREAD = threading.Thread(target=_runner, daemon=True, name="substudio_winocr")
+        _WINOCR_THREAD.start()
+        ready.wait(timeout=3.0)
+        return _WINOCR_LOOP
+
+
+def _winocr_recognize_fast(img_rgba, lang_tag):
+    """Run WinRT OcrEngine inside a persistent loop with cached engine instance."""
+    async def _coro():
+        # Try cached native OcrEngine + direct SoftwareBitmap first (lowest overhead)
+        engine = _WINOCR_ENGINE_CACHE.get(lang_tag)
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+            from winrt.windows.globalization import Language
+            from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat
+            from winrt.windows.security.cryptography import CryptographicBuffer
+            if engine is None:
+                engine = OcrEngine.try_create_from_language(Language(lang_tag))
+                if engine is not None:
+                    _WINOCR_ENGINE_CACHE[lang_tag] = engine
+            if engine is not None:
+                # Convert RGBA -> BGRA bytes for Windows SoftwareBitmap
+                w, h = img_rgba.size
+                raw_bytes = img_rgba.tobytes("raw", "BGRA")
+                buf = CryptographicBuffer.create_from_byte_array(raw_bytes)
+                sb = SoftwareBitmap.create_copy_from_buffer(buf, BitmapPixelFormat.BGRA8, w, h)
+                return await engine.recognize_async(sb)
+        except Exception:
+            pass
+        # Fallback: winocr helper still inside the persistent loop (avoids asyncio.run overhead)
+        return await _winocr.recognize_pil(img_rgba, lang=lang_tag)
+    return _coro()
 
 
 def _run_ocr_winocr(pil_img):
@@ -368,10 +450,16 @@ def _run_ocr_winocr(pil_img):
     if not HAS_WINOCR or not lang_tag:
         return None
     try:
-        img_rgba = pil_img.convert("RGBA")
-        async def _await_winocr():
-            return await _winocr.recognize_pil(img_rgba, lang=lang_tag)
-        res = asyncio.run(_await_winocr())
+        # Cap width for faster bitmap copy while keeping crisp CJK glyphs
+        if pil_img.width > 640:
+            new_h = max(24, int(pil_img.height * (640 / pil_img.width)))
+            pil_img = pil_img.resize((640, new_h), Image.BILINEAR)
+        img_rgba = pil_img if pil_img.mode == "RGBA" else pil_img.convert("RGBA")
+        loop = _ensure_winocr_loop()
+        if loop is None:
+            return None
+        fut = asyncio.run_coroutine_threadsafe(_winocr_recognize_fast(img_rgba, lang_tag), loop)
+        res = fut.result(timeout=2.5)
         if not res:
             return ""
         if isinstance(res, dict):
@@ -380,14 +468,14 @@ def _run_ocr_winocr(pil_img):
             raw = (getattr(res, "text", "") or "").strip()
             if not raw and getattr(res, "lines", None):
                 raw = " ".join((getattr(l, "text", "") or "").strip() for l in res.lines).strip()
-        raw = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", raw)
+        raw = re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", raw)
         return raw.strip()
     except Exception as exc:
         log_ui(f"[OCR:winocr] Lỗi ({exc}) -> chuyển RapidOCR dự phòng")
         return None
 
 
-def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="winocr"):
+def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=True, ocr_mode="winocr", prev_text=""):
     global LAST_AI_USED
     t0 = time.time()
     raw_b64 = (image_b64 or "").strip()
@@ -402,12 +490,15 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
         return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": "gemini", "ms": int((time.time() - t0) * 1000)}
 
     img_bytes = base64.b64decode(raw_b64)
-    pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    pil_img = Image.open(io.BytesIO(img_bytes))
+    if mode != "winocr":
+        pil_img = pil_img.convert("RGB")
 
     text = ""
     used_mode = mode
+    t_ocr_start = time.time()
 
-    # Primary fast path: Windows.Media.Ocr (50-100ms, ~5-15% CPU)
+    # Primary ultra-fast path: persistent Windows.Media.Ocr worker
     if mode == "winocr":
         win_txt = _run_ocr_winocr(pil_img)
         if win_txt is not None:
@@ -416,6 +507,7 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
         elif HAS_OCR:
             mode = "lite"
             used_mode = "lite-fallback"
+            pil_img = pil_img.convert("RGB")
         else:
             raise RuntimeError("Máy chưa cài gói ngôn ngữ tiếng Trung (zh-Hans) cho Windows OCR.")
 
@@ -433,7 +525,6 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
         LAST_AI_USED = time.time()
         lines = []
         if mode == "lite" and pil_img.height <= 90:
-            # Strict single-pass rec-only (skips det + cls completely)
             try:
                 res_rec, _ = engine(arr, use_det=False, use_cls=False, use_rec=True)
                 if res_rec:
@@ -457,27 +548,36 @@ def _run_ocr_frame(image_b64, target_lang="vi", source_lang="auto", add_pinyin=T
                         lines.append(t)
         text = " ".join(lines).strip()
 
-    if len(text) < 2 and not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", text):
+    ocr_ms = int((time.time() - t_ocr_start) * 1000)
+
+    if len(text) < 2 and not re.search(r"[一-鿿A-Za-z0-9]", text):
         text = ""
     if not text:
-        return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": used_mode, "ms": int((time.time() - t0) * 1000)}
+        return {"ok": True, "text": "", "pinyin": "", "translation": "", "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms}
+
+    # Fast short-circuit if subtitle hasn't changed on screen
+    if prev_text and text == prev_text.strip():
+        return {"ok": True, "text": text, "same": True, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms}
 
     cache_key = f"{source_lang}->{target_lang}|{int(bool(add_pinyin))}|{text}"
     if cache_key in OCR_TR_CACHE:
         py, tr = OCR_TR_CACHE[cache_key]
-        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "cached": True}
+        return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": int((time.time() - t0) * 1000), "ocr_ms": ocr_ms, "tr_ms": 0, "cached": True}
 
-    py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[\u4e00-\u9fff]", text)) else ""
+    t_tr_start = time.time()
+    py = to_pinyin_line(text) if (add_pinyin and HAS_PINYIN and re.search(r"[一-鿿]", text)) else ""
     try:
         tr = translate_fast(text, target_lang=target_lang or "vi", source_lang=source_lang or "auto")
     except Exception:
         tr = ""
+    tr_ms = int((time.time() - t_tr_start) * 1000)
+
     if len(OCR_TR_CACHE) >= 500:
         OCR_TR_CACHE.pop(next(iter(OCR_TR_CACHE)))
     OCR_TR_CACHE[cache_key] = (py, tr)
     ms_val = int((time.time() - t0) * 1000)
-    log_ui(f"[OCR:{used_mode}] {ms_val}ms | {text[:40]}")
-    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": ms_val}
+    log_ui(f"[OCR:{used_mode}] {ms_val}ms (ocr:{ocr_ms}ms tr:{tr_ms}ms) | {text[:40]}")
+    return {"ok": True, "text": text, "pinyin": py, "translation": tr, "mode": used_mode, "ms": ms_val, "ocr_ms": ocr_ms, "tr_ms": tr_ms}
 
 
 def unload_models():
@@ -1360,6 +1460,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     source_lang=data.get("source_lang", CONFIG.get("source_lang", "auto")),
                     add_pinyin=bool(data.get("add_pinyin", True)),
                     ocr_mode=ocr_mode,
+                    prev_text=str(data.get("prev_text") or ""),
                 )
                 self._send_json(200, res)
             except Exception as exc:

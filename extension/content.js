@@ -920,7 +920,53 @@
     return (changed / cur.length) * 100;
   }
 
-  function cropImageDataUrl(dataUrl, vr) {
+  let ocrCanvas = null;
+  let ocrCtx = null;
+  let ocrVideoTainted = false;
+  let ocrLastVideoSrc = "";
+  let ocrReqSeq = 0;
+
+  function ensureOcrCanvas(w, h) {
+    if (!ocrCanvas) {
+      ocrCanvas = document.createElement("canvas");
+      ocrCtx = ocrCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (ocrCanvas.width !== w || ocrCanvas.height !== h) {
+      ocrCanvas.width = w;
+      ocrCanvas.height = h;
+    }
+    return ocrCanvas;
+  }
+
+  function cropDirectFromVideo(video, force = false) {
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+    const srcKey = video.currentSrc || video.src || "";
+    if (srcKey && srcKey !== ocrLastVideoSrc) {
+      ocrLastVideoSrc = srcKey;
+      ocrVideoTainted = false;
+    }
+    if (ocrVideoTainted) return null;
+    try {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const sx = Math.max(0, ocrRegion.x * vw);
+      const sy = Math.max(0, ocrRegion.y * vh);
+      const sw = Math.max(20, ocrRegion.w * vw);
+      const sh = Math.max(12, ocrRegion.h * vh);
+      const cw = Math.min(640, Math.round(sw));
+      const ch = Math.max(12, Math.round((cw / sw) * sh));
+      const c = ensureOcrCanvas(cw, ch);
+      ocrCtx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
+      const diff = computeLumaDiff(c);
+      if (!force && diff < 1.2) return { diff, jpeg: null };
+      return { diff, jpeg: c.toDataURL("image/jpeg", 0.62) };
+    } catch (_e) {
+      ocrVideoTainted = true;
+      return null;
+    }
+  }
+
+  function cropImageDataUrl(dataUrl, vr, force = false) {
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
@@ -930,17 +976,67 @@
         const y = Math.max(0, (vr.top + ocrRegion.y * vr.height) * syRatio);
         const w = Math.max(20, ocrRegion.w * vr.width * sxRatio);
         const h = Math.max(12, ocrRegion.h * vr.height * syRatio);
-        const c = document.createElement("canvas");
-        c.width = Math.min(640, Math.round(w));
-        c.height = Math.round((c.width / w) * h);
-        const ctx = c.getContext("2d");
-        ctx.drawImage(img, x, y, w, h, 0, 0, c.width, c.height);
+        const cw = Math.min(640, Math.round(w));
+        const ch = Math.max(12, Math.round((cw / w) * h));
+        const c = ensureOcrCanvas(cw, ch);
+        ocrCtx.drawImage(img, x, y, w, h, 0, 0, cw, ch);
         const diff = computeLumaDiff(c);
+        if (!force && diff < 1.2) {
+          resolve({ diff, jpeg: null });
+          return;
+        }
         resolve({ diff, jpeg: c.toDataURL("image/jpeg", 0.62) });
       };
       img.onerror = () => resolve(null);
       img.src = dataUrl;
     });
+  }
+
+  function sendOcrJpeg(jpeg, eng, force) {
+    const reqId = ++ocrReqSeq;
+    const prevText = (!force && ocrLines.length && ocrLines[0] !== "Đang đọc & dịch...") ? ocrLines[0] : "";
+    ocrLastSentAt = Date.now();
+    if (force) ocrLines = ["Đang đọc & dịch..."];
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        ocrBusy = false;
+      }
+    };
+    const guardTimer = setTimeout(release, 3500);
+    chrome.runtime.sendMessage(
+      {
+        type: "OCR_FRAME",
+        payload: {
+          image: jpeg,
+          target_lang: state.targetLang || "vi",
+          source_lang: "auto",
+          add_pinyin: true,
+          ocr_mode: eng,
+          prev_text: prevText,
+        },
+      },
+      (res) => {
+        clearTimeout(guardTimer);
+        release();
+        if (reqId !== ocrReqSeq) return;
+        if (!res?.ok) {
+          if (force) ocrLines = [res?.error || "Không thể OCR lúc này."];
+          return;
+        }
+        if (res.same) return;
+        if (!res.text) {
+          ocrLines = force ? ["Không thấy chữ trong vùng quét."] : [];
+          return;
+        }
+        if (ocrLines.length && ocrLines[0] === res.text) return;
+        const next = [res.text];
+        if (res.pinyin) next.push(res.pinyin);
+        if (res.translation) next.push(res.translation);
+        ocrLines = next;
+      }
+    );
   }
 
   let ocrLastSentAt = 0;
@@ -949,52 +1045,38 @@
     if (ocrEditorEl || ocrBusy) return;
     if (!force && document.hidden) return;
     const eng = state.ocrEngine || "winocr";
-    const cooldown = eng === "gemini" ? 1800 : (eng === "winocr" ? 200 : 600);
+    const cooldown = eng === "gemini" ? 1800 : (eng === "winocr" ? 100 : 500);
     const now = Date.now();
     if (!force && now - ocrLastSentAt < cooldown) return;
     const video = getActiveVideoForOcr();
     if (!video) return;
     if (!force && (video.paused || video.ended)) return;
+
+    // Fast path: direct <video> canvas crop (~1ms, zero full-screen screenshot IPC)
+    const direct = cropDirectFromVideo(video, force);
+    if (direct !== null) {
+      if (!force && (!direct.jpeg || direct.diff < 1.2)) return;
+      if (direct.jpeg) {
+        ocrBusy = true;
+        sendOcrJpeg(direct.jpeg, eng, force);
+        return;
+      }
+    }
+
+    // Fallback for cross-origin tainted <video>: captureVisibleTab
     const vr = video.getBoundingClientRect();
     ocrBusy = true;
     chrome.runtime.sendMessage({ type: "CAPTURE_VISIBLE_TAB" }, async (cap) => {
-      try {
-        if (!cap?.ok || !cap.dataUrl) return;
-        const cropped = await cropImageDataUrl(cap.dataUrl, vr);
-        if (!cropped) return;
-        if (!force && cropped.diff < 1.5) return;
-        ocrLastSentAt = Date.now();
-        if (force) ocrLines = ["Đang đọc & dịch..."];
-        chrome.runtime.sendMessage(
-          {
-            type: "OCR_FRAME",
-            payload: {
-              image: cropped.jpeg,
-              target_lang: state.targetLang || "vi",
-              source_lang: "auto",
-              add_pinyin: true,
-              ocr_mode: eng,
-            },
-          },
-          (res) => {
-            if (!res?.ok) {
-              if (force) ocrLines = [res?.error || "Không thể OCR lúc này."];
-              return;
-            }
-            if (!res.text) {
-              ocrLines = force ? ["Không thấy chữ trong vùng quét."] : [];
-              return;
-            }
-            if (ocrLines.length && ocrLines[0] === res.text) return;
-            const next = [res.text];
-            if (res.pinyin) next.push(res.pinyin);
-            if (res.translation) next.push(res.translation);
-            ocrLines = next;
-          }
-        );
-      } finally {
+      if (!cap?.ok || !cap.dataUrl) {
         ocrBusy = false;
+        return;
       }
+      const cropped = await cropImageDataUrl(cap.dataUrl, vr, force);
+      if (!cropped || (!force && (!cropped.jpeg || cropped.diff < 1.2)) || !cropped.jpeg) {
+        ocrBusy = false;
+        return;
+      }
+      sendOcrJpeg(cropped.jpeg, eng, force);
     });
   }
 
@@ -1002,7 +1084,7 @@
     if (state.mode === "ocr" && state.enabled && !state.ocrOnDemand) {
       if (!ocrTimer) {
         ocrPrevLuma = null;
-        ocrTimer = setInterval(() => pollOcrOnce(false), 200);
+        ocrTimer = setInterval(() => pollOcrOnce(false), 100);
         pollOcrOnce(false);
       }
     } else if (ocrTimer) {
